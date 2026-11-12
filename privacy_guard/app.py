@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, QSize, QEventLoop
+from PySide6.QtCore import Qt, QTimer, QSize, QEventLoop, QObject, Signal
 from PySide6.QtGui import (
     QColor, QPainter, QPen, QPixmap, QIcon, QFont, QFontDatabase, QCloseEvent,
 )
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 from .detection import CameraWorker, OWNER_MATCH_THRESHOLD
 from .policy import AlertPolicy, HoldTrigger, ArmState
 from .recording import AudioRecorder, ScreenRecorder, grab_screen_gdi, save_image
+from .merge import MergeQueue, find_sessions
 from . import storage
 
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
@@ -213,6 +214,12 @@ class BlackoutOverlay(QWidget):
         self.owner.handle_blackout_key(Qt.Key.Key_Space)
 
 
+class MergeBridge(QObject):
+    """Carry merge results from the merge thread to the GUI thread."""
+
+    done = Signal(object, bool)  # MergeResult, manual
+
+
 class RecordingController:
     """Start and stop a single silent recording session (camera, screen, audio).
 
@@ -288,6 +295,7 @@ class RecordingController:
         self.active = True
 
     def stop(self):
+        finished_dir = self.dir if self.active else None
         if self.window.worker is not None:
             self.window.worker.set_camera_recording(False)
         if self.screen is not None:
@@ -300,6 +308,8 @@ class RecordingController:
         self.reason = None
         self.dir = None
         self.has_camera = False
+        if finished_dir is not None:
+            self.window.on_session_finished(finished_dir)
 
 
 class MainWindow(QMainWindow):
@@ -330,6 +340,13 @@ class MainWindow(QMainWindow):
         self.owner_clear_trigger = HoldTrigger(on_seconds=1.5, off_seconds=0.0)
         self.auto_close_owner = bool(self.settings.get("auto_close_owner", True))
         self.guard_snapshot = bool(self.settings.get("guard_snapshot", True))
+        self.auto_merge = bool(self.settings.get("auto_merge", True))
+        self.merge_bridge = MergeBridge()
+        self.merge_bridge.done.connect(self.on_merge_done)
+        self.merge_queue = MergeQueue(on_done=self.merge_bridge.done.emit)
+        self.merge_count = 0
+        self.merge_note = ""
+        self._manual_results = []
         self._auto_closed = False
         self.owner_features = storage.load_owner()
         self.owner_present = None
@@ -391,7 +408,7 @@ class MainWindow(QMainWindow):
             side.addWidget(label("●  便携模式", "eyebrow"))
             side.addWidget(label("数据保存在程序目录的\ndata 文件夹", "small", True))
         side.addSpacing(20)
-        side.addWidget(label("v2.5 · YuNet + SFace", "small"))
+        side.addWidget(label("v2.6 · YuNet + SFace", "small"))
         shell.addWidget(sidebar)
         self.pages = QStackedWidget()
         shell.addWidget(self.pages, 1)
@@ -647,9 +664,23 @@ class MainWindow(QMainWindow):
         self.manual_stop_spin.setToolTip("手动录像达到该时长自动停止。0 为一直录到再次点击。")
         lengths.addLayout(self._field("手动录像自动停止", self.manual_stop_spin), 1)
         rec.addLayout(lengths)
+        self.merge_toggle = toggle("录像结束后合成一个视频（画中画＋录音）")
+        self.merge_toggle.clicked.connect(self.on_merge_toggled)
+        rec.addWidget(self.merge_toggle)
+        merge_row = QHBoxLayout()
+        self.merge_status = label("", "muted", True)
+        merge_row.addWidget(self.merge_status, 1)
+        self.merge_button = QPushButton("合成已有录像…")
+        self.merge_button.setToolTip("选择一个录像文件夹（或整个录像保存位置）补做合成。")
+        self.merge_button.clicked.connect(self.choose_merge_folder)
+        merge_row.addWidget(self.merge_button)
+        rec.addLayout(merge_row)
         rec.addWidget(label(
             "卫兵模式与手动录像始终录摄像头＋屏幕；录音保存为同一文件夹内的 audio.wav，"
-            "约在录像开始 0.5 秒后接入。首次使用请在 Windows 设置中允许访问麦克风。", "small", True))
+            "约在录像开始 0.5 秒后接入。首次使用请在 Windows 设置中允许访问麦克风。"
+            "合成在后台进行：屏幕铺满、摄像头在右下角，按录制时间对齐录音，生成同一文件夹内的「合成.mp4」；"
+            "检查无误后原来的 camera.mp4 / screen.mp4 / audio.wav 移入回收站（U 盘、网络位置没有回收站，原文件保留）。",
+            "small", True))
         rec.addStretch()
         row.addWidget(rec_card, 1)
 
@@ -750,7 +781,7 @@ class MainWindow(QMainWindow):
             ("03  退出黑屏与布防", "已录入本人面孔时，其他人离开、画面中只剩被识别为本人的一人并持续约 1.5 秒后，黑屏自动关闭并保持布防（可在「录像与设置」关闭此功能）；只剩陌生人或无人时黑屏保持。也可手动：按 Esc 为撤防，之后需手动点击「重新布防」才会再次生效；按其他任意键为暂离，经设定时间（默认 60 秒，可调）后自动重新布防。"),
             ("04  无感录像", "开启「检测到两人自动录像」后，多人出现时自动录制摄像头；可选同时录屏。录像不在桌面显示任何提示，文件带时间戳并仅保存在本机。也可用「手动录像」随时开始。"),
             ("05  卫兵模式", "先「录入本人面孔」建立本人模板，再开启卫兵模式。当画面中只有一个非本人独自在屏幕前时（无人值守），先拍一张摄像头照片并截屏，再开始录制摄像头与屏幕，用于离开时取证。"),
-            ("06  录音与抓拍", "在「录像与设置」页可开启录像时同时录音（audio.wav，与视频同一文件夹）。检测到两人时自动抓拍摄像头照片，并可同时截屏；截屏在黑屏出现前完成。也可点「立即抓拍」手动抓拍。"),
+            ("06  录音与抓拍", "在「录像与设置」页可开启录像时同时录音（audio.wav，与视频同一文件夹）；录像结束后可自动把摄像头、屏幕和录音合成一个「合成.mp4」（画中画）。检测到两人时自动抓拍摄像头照片，并可同时截屏；截屏在黑屏出现前完成。也可点「立即抓拍」手动抓拍。"),
             ("07  录像何时停止", "两人录像在人数少于两人持续设定秒数后停止，卫兵录像在独自陌生人消失持续设定秒数后停止，手动录像需再次点击（或设定自动停止时间）。可设「单段最长录像」在超时后自动分段，避免单个文件过大。以上均在「录像与设置」页调节。"),
             ("08  保存位置", "录像与抓拍分开存放，均可在「录像与设置」页更改，两个文件夹必须不同。默认位于用户目录下 PrivacyGuard\\recordings 与 PrivacyGuard\\snapshots。"),
             ("09  二级密码与一键清理", "在「录像与设置」页可设置二级密码。设置后：更改/查看保存路径、打开文件夹、重新录入本人、关闭卫兵模式都需要密码；路径正常状态下隐藏，点「显示路径」并验证后才显示。「一键清理」会永久删除全部录像与截图，需要密码＋人脸验证（须先开始监测、已录入本人）。此为应用内保护，不能阻止直接访问磁盘文件的人。"),
@@ -818,6 +849,7 @@ class MainWindow(QMainWindow):
             "snapshot_screen": bool(self.snapshot_screen),
             "auto_close_owner": bool(self.auto_close_owner),
             "guard_snapshot": bool(self.guard_snapshot),
+            "auto_merge": bool(self.auto_merge),
         })
         storage.save_settings(self.settings)
 
@@ -1187,6 +1219,83 @@ class MainWindow(QMainWindow):
         self.guard_snapshot = self.guardsnap_toggle.isChecked()
         self.save_current_settings()
 
+    # ---- merging camera + screen + audio into one video ---------------------
+    def on_merge_toggled(self):
+        self.auto_merge = self.merge_toggle.isChecked()
+        self.save_current_settings()
+        self.refresh_merge_status()
+
+    def on_session_finished(self, folder):
+        """A recording session closed: merge it in the background if enabled."""
+        if self.auto_merge:
+            self.merge_queue.submit(Path(folder))
+            self.refresh_merge_status()
+
+    def choose_merge_folder(self):
+        if not self.require_password("合成录像 · 请输入二级密码"):
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择要合成的录像文件夹（可选整个录像保存位置）", str(self.recordings_base()))
+        if folder:
+            self.merge_folder(Path(folder))
+
+    def merge_folder(self, folder):
+        """Queue a chosen session folder, or every unmerged session inside it."""
+        folder = Path(folder)
+        active = Path(self.rec.dir).resolve() if self.rec.active and self.rec.dir else None
+        sessions = [p for p in find_sessions(folder) if p.resolve() != active]
+        if not sessions:
+            if active is not None and folder.resolve() == active:
+                self._info("这个文件夹正在录像，录像结束后才能合成。")
+            else:
+                self._info("这里没有需要合成的录像（需要同一文件夹内至少两个文件，且尚未合成过）。")
+            return 0
+        if len(sessions) > 1 and not self._confirm(
+                f"找到 {len(sessions)} 段尚未合成的录像，全部合成吗？\n"
+                "合成成功后，各段原文件会移入回收站。"):
+            return 0
+        queued = sum(1 for p in sessions if self.merge_queue.submit(p, manual=True, delay=0.0))
+        self.refresh_merge_status()
+        return queued
+
+    def on_merge_done(self, result, manual):
+        if result.ok:
+            self.merge_count += 1
+            self.merge_note = ""
+        elif not result.skipped:
+            self.merge_note = f"{result.folder.name}：{result.message}"
+        self.refresh_merge_status()
+        if not manual:
+            return
+        self._manual_results.append(result)
+        if self.merge_queue.pending:
+            return
+        results, self._manual_results = self._manual_results, []
+        if len(results) == 1:
+            self._info(results[0].message)
+            return
+        ok = sum(1 for r in results if r.ok)
+        failed = [r for r in results if not r.ok]
+        text = f"合成完成：成功 {ok} 段"
+        if failed:
+            text += f"，未成功 {len(failed)} 段。\n" + "\n".join(
+                f"{r.folder.name}：{r.message}" for r in failed[:5])
+        self._info(text)
+
+    def refresh_merge_status(self):
+        if not hasattr(self, "merge_status"):
+            return
+        pending = self.merge_queue.pending
+        parts = []
+        if pending:
+            parts.append(f"正在合成 {pending} 段…")
+        if self.merge_count:
+            parts.append(f"本次已合成 {self.merge_count} 段")
+        if self.merge_note:
+            parts.append(self.merge_note)
+        self.merge_status.setText(" · ".join(parts) if parts else
+                                  ("录像结束后自动合成" if self.auto_merge else "自动合成已关闭"))
+
     def on_autoclose_toggled(self):
         self.auto_close_owner = self.autoclose_toggle.isChecked()
         if self.worker is not None and self.overlays and not self.overlay_is_test:
@@ -1550,6 +1659,8 @@ class MainWindow(QMainWindow):
             self.snap2p_toggle.setChecked(self.snapshot_2p)
             self.snapscreen_toggle.setChecked(self.snapshot_screen)
             self.guardsnap_toggle.setChecked(self.guard_snapshot)
+            self.merge_toggle.setChecked(self.auto_merge)
+            self.refresh_merge_status()
             self.autoclose_toggle.setChecked(self.auto_close_owner)
             self.manual_rec_toggle.setChecked(self.manual_recording)
         if hasattr(self, "pw_button"):
@@ -1585,7 +1696,12 @@ def main(argv=None):
     parser.add_argument("--page", type=int, default=0, help="配合 --screenshot：0 实时监测，1 录像与设置，2 使用说明")
     parser.add_argument("--alert-screenshot", type=Path, help="渲染全屏黑屏提示到 PNG 后退出；不会打开摄像头")
     parser.add_argument("--smoke-test", action="store_true", help="加载识别模型和界面后退出；不会打开摄像头")
+    parser.add_argument("--merge-selftest", action="store_true",
+                        help="在临时文件夹合成一段测试录像（H.264+AAC）后退出；成功返回 0")
     args = parser.parse_args(argv)
+    if args.merge_selftest:
+        from .merge import selftest
+        return 0 if selftest().ok else 1
     app = QApplication(sys.argv[:1])
     if not QFontDatabase.families() and sys.platform == "win32":
         # Qt's headless platform does not enumerate installed Windows fonts.

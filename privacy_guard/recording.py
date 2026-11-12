@@ -13,6 +13,7 @@ and ``source_factory`` can be injected for other platforms or tests.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from datetime import datetime
@@ -51,6 +52,34 @@ def draw_timestamp(frame: np.ndarray, label: str | None = None) -> np.ndarray:
         cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), thickness, cv2.LINE_AA,
     )
     return frame
+
+
+TIMELINE_NAME = "timeline.json"
+_timeline_lock = threading.Lock()
+
+
+def note_track_start(path: Path, wall_time: float | None = None) -> None:
+    """Record when a track's first sample was captured (epoch seconds).
+
+    Each session folder gets a small ``timeline.json`` mapping file name to
+    start time, so camera, screen and microphone files can later be lined up
+    and merged into one video. Only the first start of a file is kept; a
+    failure here never affects recording.
+    """
+    path = Path(path)
+    stamp = time.time() if wall_time is None else float(wall_time)
+    timeline = path.parent / TIMELINE_NAME
+    with _timeline_lock:
+        try:
+            data = json.loads(timeline.read_text(encoding="utf-8")) if timeline.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+            if path.name in data:
+                return
+            data[path.name] = stamp
+            timeline.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception:
+            pass
 
 
 class VideoSink:
@@ -146,6 +175,11 @@ class VideoSink:
         stamped = draw_timestamp(np.ascontiguousarray(frame), self.label)
         if timestamp is not None and self._t0 is None:
             self._t0 = float(timestamp)
+        if self.frames_written == 0:
+            wall = time.time()
+            if timestamp is not None:
+                wall -= max(0.0, time.monotonic() - float(timestamp))
+            note_track_start(self.path, wall)
         self._emit(stamped)
         self._last = stamped
 
@@ -483,6 +517,8 @@ class AudioRecorder:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Capture runs from here; the merge step uses this to line up audio.
+            note_track_start(self.path)
             with wave.open(str(self.path), "wb") as wav:
                 wav.setnchannels(self.channels)
                 wav.setsampwidth(2)

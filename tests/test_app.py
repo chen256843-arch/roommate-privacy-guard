@@ -106,6 +106,33 @@ class FakeAudioRecorder:
         self.stopped = True
 
 
+class FakeMergeQueue:
+    """Record merge submissions; never touches files or starts a thread."""
+
+    instances = []
+
+    def __init__(self, merge_fn=None, on_done=None, delay=3.0):
+        self.on_done = on_done
+        self.submitted = []
+        self._pending = set()
+        FakeMergeQueue.instances.append(self)
+
+    def submit(self, folder, manual=False, delay=None):
+        if str(folder) in self._pending:
+            return False
+        self._pending.add(str(folder))
+        self.submitted.append((Path(folder), manual, delay))
+        return True
+
+    @property
+    def pending(self):
+        return len(self._pending)
+
+    def finish(self, result, manual):
+        self._pending.discard(str(result.folder))
+        self.on_done(result, manual)
+
+
 class FakeScreen(QObject):
     geometryChanged = Signal(QRect)
 
@@ -147,6 +174,11 @@ class MainWindowIntegrationTests(unittest.TestCase):
         q.start(); self.addCleanup(q.stop)
         g = patch.object(app_module.QInputDialog, "getText", return_value=("", False))
         g.start(); self.addCleanup(g.stop)
+        d = patch.object(app_module.QFileDialog, "getExistingDirectory", return_value="")
+        d.start(); self.addCleanup(d.stop)
+        FakeMergeQueue.instances = []
+        m = patch.object(app_module, "MergeQueue", FakeMergeQueue)
+        m.start(); self.addCleanup(m.stop)
 
         self.camera_guard = patch(
             "privacy_guard.detection.cv2.VideoCapture",
@@ -891,6 +923,113 @@ class MainWindowIntegrationTests(unittest.TestCase):
         stored = storage_module.load_settings()
         self.assertEqual(stored["rearm_seconds"], 120.0)
         self.assertFalse(stored["auto_record_2p"])
+
+    # ---- merging into one video (2.6) ---------------------------------------
+    def make_session_dir(self, name, files=("camera.mp4", "screen.mp4", "audio.wav")):
+        folder = Path(self.tmp.name) / "recordings" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        for file_name in files:
+            (folder / file_name).write_bytes(b"x")
+        return folder
+
+    def test_finished_recording_is_queued_for_merge(self):
+        self.start()
+        self.window.manual_rec_toggle.setChecked(True)
+        self.window.on_manual_rec_toggled()
+        session = self.window.rec.dir
+        queue = self.window.merge_queue
+        self.assertEqual(queue.submitted, [])  # nothing while still recording
+        self.window.manual_rec_toggle.setChecked(False)
+        self.window.on_manual_rec_toggled()
+        self.assertEqual(queue.submitted, [(session, False, None)])
+        self.assertIn("正在合成 1 段", self.window.merge_status.text())
+
+    def test_auto_merge_can_be_turned_off_and_persists(self):
+        self.assertTrue(self.window.merge_toggle.isChecked())  # default on
+        self.window.merge_toggle.setChecked(False)
+        self.window.on_merge_toggled()
+        self.assertFalse(storage_module.load_settings()["auto_merge"])
+        self.assertIn("已关闭", self.window.merge_status.text())
+        self.start()
+        self.window.manual_rec_toggle.setChecked(True)
+        self.window.on_manual_rec_toggled()
+        self.window.manual_rec_toggle.setChecked(False)
+        self.window.on_manual_rec_toggled()
+        self.assertEqual(self.window.merge_queue.submitted, [])
+
+    def test_segment_split_queues_the_closed_segment(self):
+        self.start()
+        self.window.manual_rec_toggle.setChecked(True)
+        self.window.on_manual_rec_toggled()
+        first = self.window.rec.dir
+        self.window.rec.split("手动", True, True)
+        self.assertNotEqual(self.window.rec.dir, first)
+        self.assertEqual([s[0] for s in self.window.merge_queue.submitted], [first])
+
+    def test_manual_merge_requires_password_and_queues_chosen_folder(self):
+        folder = self.make_session_dir("2026-11-12_10-00-00_两人")
+        with patch.object(self.window, "_info") as info:
+            self.window.choose_merge_folder()  # no password set: refused
+        info.assert_called_once()
+        self.assertEqual(self.window.merge_queue.submitted, [])
+        self.set_pw("1234")
+        with patch.object(self.window, "ask_password", return_value="1234"),              patch.object(app_module.QFileDialog, "getExistingDirectory",
+                          return_value=str(folder)):
+            self.window.choose_merge_folder()
+        self.assertEqual(self.window.merge_queue.submitted, [(folder, True, 0.0)])
+
+    def test_manual_merge_of_root_queues_unmerged_sessions_after_confirm(self):
+        a = self.make_session_dir("a")
+        b = self.make_session_dir("b", ("screen.mp4", "audio.wav"))
+        self.make_session_dir("single", ("camera.mp4",))
+        done = self.make_session_dir("done")
+        (done / "合成.mp4").write_bytes(b"x")
+        root = a.parent
+        with patch.object(self.window, "_confirm", return_value=False):
+            self.assertEqual(self.window.merge_folder(root), 0)
+        with patch.object(self.window, "_confirm", return_value=True):
+            self.assertEqual(self.window.merge_folder(root), 2)
+        self.assertEqual([s[0] for s in self.window.merge_queue.submitted], [a, b])
+
+    def test_manual_merge_refuses_the_folder_being_recorded(self):
+        self.start()
+        self.window.manual_rec_toggle.setChecked(True)
+        self.window.on_manual_rec_toggled()
+        active = self.window.rec.dir
+        for name in ("camera.mp4", "screen.mp4"):
+            (active / name).write_bytes(b"x")
+        with patch.object(self.window, "_info") as info:
+            self.assertEqual(self.window.merge_folder(active), 0)
+        self.assertIn("正在录像", info.call_args[0][0])
+        self.assertEqual(self.window.merge_queue.submitted, [])
+
+    def test_merge_results_update_status_and_manual_summary(self):
+        from privacy_guard.merge import MergeResult
+
+        queue = self.window.merge_queue
+        a = self.make_session_dir("a")
+        b = self.make_session_dir("b")
+        queue.submit(a, manual=True, delay=0.0)
+        queue.submit(b, manual=True, delay=0.0)
+        with patch.object(self.window, "_info") as info:
+            queue.finish(MergeResult(a, True, "已合成 合成.mp4（3 秒，含录音）"), True)
+            info.assert_not_called()  # wait for the whole batch
+            queue.finish(MergeResult(b, False, "合成失败，原文件未改动：坏文件"), True)
+        text = info.call_args[0][0]
+        self.assertIn("成功 1 段", text)
+        self.assertIn("b：合成失败", text)
+        self.assertIn("本次已合成 1 段", self.window.merge_status.text())
+        self.assertIn("坏文件", self.window.merge_status.text())
+
+    def test_automatic_merge_result_shows_no_dialog(self):
+        from privacy_guard.merge import MergeResult
+
+        a = self.make_session_dir("a")
+        self.window.merge_queue.submit(a)
+        with patch.object(self.window, "_info") as info:
+            self.window.merge_queue.finish(MergeResult(a, True, "ok"), False)
+        info.assert_not_called()
+        self.assertIn("本次已合成 1 段", self.window.merge_status.text())
 
 
 if __name__ == "__main__":
