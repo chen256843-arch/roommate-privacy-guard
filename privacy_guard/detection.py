@@ -22,6 +22,12 @@ from .recording import VideoSink, save_image
 
 # OpenCV's recommended cosine threshold for "same identity" with SFace.
 OWNER_MATCH_THRESHOLD = 0.363
+# Owner recognition (SFace, ~30-50 ms per face) runs at most this often; frames
+# in between reuse the last result. ~3 checks per second is far faster than
+# the 1.5-2 s triggers that act on it.
+IDENTIFY_INTERVAL_SECONDS = 0.33
+# Camera clips are written at this rate; slow frames are padded to real time.
+CAMERA_VIDEO_FPS = 10.0
 
 
 class FaceCounter:
@@ -224,6 +230,11 @@ class CameraWorker(QThread):
         self._snapshot: tuple[Path, str] | None = None
         self._verify_requested = False
         self._identify = False  # recognize faces while a blackout is shown
+        self.identify_interval = IDENTIFY_INTERVAL_SECONDS
+        # Last recognition: (time, face centers, owner_present, stranger_alone,
+        # box colors). Cleared whenever the owner template changes.
+        self._identity_cache = None
+        self._identity_gen = 0  # bumped on template change; drops stale results
 
     # ---- GUI-thread controls (thread-safe) --------------------------------
     def set_guard(self, enabled: bool, owner_features=None, threshold=None) -> None:
@@ -233,6 +244,8 @@ class CameraWorker(QThread):
                 self._owner_features = list(owner_features)
             if threshold is not None:
                 self._match_threshold = float(threshold)
+            self._identity_cache = None
+            self._identity_gen += 1
 
     def set_enrolling(self, enrolling: bool) -> None:
         with self._lock:
@@ -345,16 +358,59 @@ class CameraWorker(QThread):
         stranger_alone = len(faces) == 1 and not owner_present and bool(owner_features)
         return owner_present, stranger_alone, box_colors, largest_feature
 
-    def _record_frame(self, sink, frame) -> "VideoSink | None":
+    @staticmethod
+    def _face_centers(faces) -> np.ndarray:
+        if faces is None or len(faces) == 0:
+            return np.zeros((0, 2), np.float32)
+        boxes = np.asarray(faces, dtype=np.float32)[:, :4]
+        return boxes[:, :2] + boxes[:, 2:4] / 2.0
+
+    def _recognize(self, recognizer, frame, faces, now: float, fresh: bool):
+        """Throttled :meth:`_analyze`: reuse the last result between checks.
+
+        A fresh recognition runs when ``fresh`` is requested (verification,
+        enrollment), when the cached result is older than
+        :attr:`identify_interval`, or when the number of faces changed. Reused
+        box colors follow each face by nearest center so they do not swap.
+        Returns the same tuple as :meth:`_analyze` plus whether it was fresh.
+        """
+        count = 0 if faces is None else len(faces)
+        with self._lock:
+            cache = self._identity_cache
+            generation = self._identity_gen
+        if (
+            not fresh
+            and cache is not None
+            and now - cache[0] < self.identify_interval
+            and len(cache[1]) == count
+        ):
+            _, old_centers, owner_present, stranger_alone, old_colors = cache
+            colors = [None] * count
+            if count:
+                centers = self._face_centers(faces)
+                for index, center in enumerate(centers):
+                    nearest = int(np.argmin(((old_centers - center) ** 2).sum(axis=1)))
+                    colors[index] = old_colors[nearest]
+            return owner_present, stranger_alone, colors, None, False
+        owner_present, stranger_alone, colors, sample = self._analyze(recognizer, frame, faces)
+        with self._lock:
+            if generation == self._identity_gen:  # template unchanged meanwhile
+                self._identity_cache = (
+                    now, self._face_centers(faces), owner_present, stranger_alone,
+                    list(colors),
+                )
+        return owner_present, stranger_alone, colors, sample, True
+
+    def _record_frame(self, sink, frame, timestamp=None) -> "VideoSink | None":
         """Open/continue/close the camera sink to match the recording flag."""
         with self._lock:
             rec_on = self._rec_on
             rec_dir = self._rec_dir
         if rec_on and rec_dir is not None:
             if sink is None:
-                sink = VideoSink(rec_dir / "camera.mp4", fps=10.0, label="CAM")
+                sink = VideoSink(rec_dir / "camera.mp4", fps=CAMERA_VIDEO_FPS, label="CAM")
             canvas, _, _ = _canvas(frame)
-            sink.write(canvas)
+            sink.write(canvas, timestamp)
             return sink
         if sink is not None:
             sink.close()
@@ -416,16 +472,22 @@ class CameraWorker(QThread):
                 with self._lock:
                     verify = self._verify_requested
                     self._verify_requested = False
+                    enrolling = self._enrolling
                     need_analysis = (
-                        self._guard_enabled or self._enrolling or self._identify or verify
+                        self._guard_enabled or enrolling or self._identify or verify
                     )
+                    if not need_analysis:
+                        self._identity_cache = None
                 if need_analysis and not recognizer_tried:
                     recognizer = self._load_recognizer()
                     recognizer_tried = True
                 box_colors = None
                 if need_analysis and recognizer is not None:
-                    owner_present, stranger_alone, box_colors, sample = self._analyze(
-                        recognizer, mirrored, faces
+                    # Recognition is throttled, but ``analysis`` is still sent
+                    # every frame so the hold triggers never see a frame gap.
+                    owner_present, stranger_alone, box_colors, sample, _ = self._recognize(
+                        recognizer, mirrored, faces, sampled_at,
+                        fresh=verify or enrolling,
                     )
                     if sample is not None:
                         self.owner_sample.emit(sample)
@@ -442,7 +504,7 @@ class CameraWorker(QThread):
                 # Photo first, then recording: a snapshot requested together with
                 # a new recording is taken from the frame before writing starts.
                 self._take_pending_snapshot(mirrored)
-                sink = self._record_frame(sink, mirrored)
+                sink = self._record_frame(sink, mirrored, sampled_at)
                 preview = _preview_image(mirrored, faces, box_colors)
                 self.frame_ready.emit(preview, len(faces), sampled_at)
         except Exception as exc:

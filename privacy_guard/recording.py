@@ -57,47 +57,103 @@ class VideoSink:
     """A fixed-size ``cv2.VideoWriter`` that stamps and normalizes each frame.
 
     The first written frame fixes the output size; later frames are resized to
-    match. ``write`` and ``close`` tolerate a writer that failed to open so a
+    match. With ``max_width`` the output is scaled down (aspect kept, even
+    size) so a wide or 4K desktop does not produce huge, CPU-heavy files.
+
+    When ``write`` is given a monotonic capture time, the file keeps real-time
+    pacing: frame ``k`` stands for ``t0 + k / fps``. If capture falls behind,
+    the previous (already stamped) frame is repeated to fill the gap, so a clip
+    never plays back fast-forwarded; a frame arriving early for its slot is
+    dropped. One gap is padded by at most ``max_gap_seconds`` -- after a longer
+    stall (e.g. a frozen camera) the timeline is re-based instead of inventing
+    a long still segment. Without a time, frames are simply appended.
+
+    ``write`` and ``close`` tolerate a writer that failed to open so a
     recording problem never crashes detection.
     """
 
-    def __init__(self, path: Path, fps: float = 10.0, label: str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        fps: float = 10.0,
+        label: str | None = None,
+        max_width: int | None = None,
+        max_gap_seconds: float = 5.0,
+    ) -> None:
         self.path = Path(path)
         self.fps = float(fps) if fps and fps > 0 else 10.0
         self.label = label
+        self.max_width = int(max_width) if max_width and max_width > 0 else None
+        self.max_gap_frames = max(0, int(round(max_gap_seconds * self.fps)))
         self._writer: cv2.VideoWriter | None = None
         self._size: tuple[int, int] | None = None
+        self._t0: float | None = None
+        self._last: np.ndarray | None = None
+        self.frames_written = 0  # frames in the file, padding included
+        self.frames_padded = 0  # repeated frames inserted to keep real time
 
     @property
     def opened(self) -> bool:
         return self._writer is not None and self._writer.isOpened()
 
-    def write(self, frame: np.ndarray) -> None:
+    @property
+    def size(self) -> tuple[int, int] | None:
+        """Output ``(width, height)`` once the first frame fixed it."""
+        return self._size
+
+    def _output_size(self, width: int, height: int) -> tuple[int, int]:
+        if self.max_width and width > self.max_width:
+            height = max(2, int(round(height * self.max_width / width)))
+            width = self.max_width
+        # Even dimensions keep common codecs happy.
+        return max(2, width - (width % 2)), max(2, height - (height % 2))
+
+    def _emit(self, frame: np.ndarray) -> None:
+        if self._writer is not None and self._writer.isOpened():
+            self._writer.write(frame)
+        self.frames_written += 1
+
+    def write(self, frame: np.ndarray, timestamp: float | None = None) -> None:
         if frame is None or getattr(frame, "size", 0) == 0:
             return
         if frame.ndim == 2:
             frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
         elif frame.shape[2] == 4:
             frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        if timestamp is not None and self._t0 is not None:
+            slot = int(round((timestamp - self._t0) * self.fps))
+            if slot < self.frames_written:
+                return  # this time slot is already covered
+            gap = slot - self.frames_written
+            if gap > self.max_gap_frames:
+                gap = self.max_gap_frames
+                # Re-base so the frame being written lands on the next slot.
+                self._t0 = timestamp - (self.frames_written + gap) / self.fps
+            if self._last is not None:
+                for _ in range(gap):
+                    self._emit(self._last)
+                    self.frames_padded += 1
         if self._writer is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             height, width = frame.shape[:2]
-            # Even dimensions keep common codecs happy.
-            self._size = (width - (width % 2), height - (height % 2))
+            self._size = self._output_size(width, height)
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             self._writer = cv2.VideoWriter(
                 str(self.path), fourcc, self.fps, self._size
             )
         if self._size is not None and (frame.shape[1], frame.shape[0]) != self._size:
-            frame = cv2.resize(frame, self._size)
+            frame = cv2.resize(frame, self._size, interpolation=cv2.INTER_AREA)
         stamped = draw_timestamp(np.ascontiguousarray(frame), self.label)
-        if self._writer is not None and self._writer.isOpened():
-            self._writer.write(stamped)
+        if timestamp is not None and self._t0 is None:
+            self._t0 = float(timestamp)
+        self._emit(stamped)
+        self._last = stamped
 
     def close(self) -> None:
         if self._writer is not None:
             self._writer.release()
             self._writer = None
+        self._last = None
 
 
 def save_image(path: Path, frame: np.ndarray, label: str | None = None, quality: int = 92) -> Path:
@@ -171,6 +227,11 @@ def grab_screen_gdi() -> np.ndarray:
     return image[:, :, :3].copy()
 
 
+# Screen video is scaled to at most this width (Full HD); snapshots keep the
+# native resolution so evidence stays readable.
+SCREEN_VIDEO_MAX_WIDTH = 1920
+
+
 class ScreenRecorder:
     """Record the desktop to a timestamped file on a background thread.
 
@@ -185,11 +246,13 @@ class ScreenRecorder:
         fps: float = 8.0,
         grab_fn=None,
         label: str = "SCREEN",
+        max_width: int | None = SCREEN_VIDEO_MAX_WIDTH,
     ) -> None:
         self.path = Path(path)
         self.fps = float(fps) if fps and fps > 0 else 8.0
         self.grab_fn = grab_fn or grab_screen_gdi
         self.label = label
+        self.max_width = max_width
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.frames_written = 0
@@ -212,12 +275,13 @@ class ScreenRecorder:
         return self._thread is not None and self._thread.is_alive()
 
     def _run(self) -> None:
-        sink = VideoSink(self.path, self.fps, label=self.label)
+        sink = VideoSink(self.path, self.fps, label=self.label, max_width=self.max_width)
         interval = 1.0 / self.fps
         failures = 0
         try:
             next_at = time.monotonic()
             while not self._stop.is_set():
+                grabbed_at = time.monotonic()
                 try:
                     frame = self.grab_fn()
                 except Exception:
@@ -228,8 +292,10 @@ class ScreenRecorder:
                     continue
                 failures = 0
                 if frame is not None and getattr(frame, "size", 0):
-                    sink.write(np.ascontiguousarray(frame))
-                    self.frames_written += 1
+                    # The grab time paces the file: slow grabs are padded with
+                    # the previous frame so playback speed stays real.
+                    sink.write(np.ascontiguousarray(frame), grabbed_at)
+                    self.frames_written = sink.frames_written
                 next_at += interval
                 delay = next_at - time.monotonic()
                 if delay < 0:

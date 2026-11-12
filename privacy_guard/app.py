@@ -391,7 +391,7 @@ class MainWindow(QMainWindow):
             side.addWidget(label("●  便携模式", "eyebrow"))
             side.addWidget(label("数据保存在程序目录的\ndata 文件夹", "small", True))
         side.addSpacing(20)
-        side.addWidget(label("v2.4 · YuNet + SFace", "small"))
+        side.addWidget(label("v2.5 · YuNet + SFace", "small"))
         shell.addWidget(sidebar)
         self.pages = QStackedWidget()
         shell.addWidget(self.pages, 1)

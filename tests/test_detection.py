@@ -170,6 +170,170 @@ class WorkerSnapshotTests(unittest.TestCase):
             self.assertTrue(target.is_file())
 
 
+class _FakeRecognizer:
+    """Counts feature calls; a face matches the owner when its x < 300."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def feature(self, frame, face):
+        self.calls += 1
+        return np.array([1.0 if face[0] < 300 else -1.0], np.float32)
+
+    def best_match(self, feature, owner_features):
+        return float(feature[0])
+
+
+def _faces(*xs):
+    return np.array([[x, 100, 80, 80] + [0] * 10 + [0.9] for x in xs], np.float32)
+
+
+class RecognitionThrottleTests(unittest.TestCase):
+    """2.5: SFace runs ~3x/s; frames in between reuse the last result."""
+
+    def setUp(self):
+        from privacy_guard.detection import CameraWorker, IDENTIFY_INTERVAL_SECONDS
+
+        self.interval = IDENTIFY_INTERVAL_SECONDS
+        self.worker = CameraWorker(0, MODEL)  # never started
+        self.worker.set_guard(True, owner_features=[np.ones(1, np.float32)])
+        self.recognizer = _FakeRecognizer()
+        self.frame = np.zeros((480, 640, 3), np.uint8)
+
+    def _run(self, faces, t, fresh=False):
+        return self.worker._recognize(self.recognizer, self.frame, faces, t, fresh)
+
+    def test_interval_is_about_three_per_second(self):
+        self.assertGreaterEqual(1.0 / self.interval, 2.5)
+        self.assertLessEqual(1.0 / self.interval, 4.0)
+
+    def test_recognition_runs_about_three_times_per_second_but_answers_every_frame(self):
+        results = []
+        fresh_count = 0
+        for index in range(30):  # 3 s at 10 fps, one stranger alone
+            owner, stranger, colors, _, fresh = self._run(_faces(400), index * 0.1)
+            results.append((owner, stranger, len(colors)))
+            fresh_count += fresh
+        self.assertEqual(len(results), 30)  # an answer for every frame
+        self.assertTrue(all(r == (False, True, 1) for r in results))
+        self.assertLessEqual(fresh_count, 10)
+        self.assertGreaterEqual(fresh_count, 7)
+        self.assertEqual(self.recognizer.calls, fresh_count)  # 1 face per run
+
+    def test_face_count_change_forces_fresh_result(self):
+        self._run(_faces(100), 0.0)  # owner alone
+        owner, stranger, colors, _, fresh = self._run(_faces(100, 400), 0.1)
+        self.assertTrue(fresh)
+        self.assertTrue(owner)
+        self.assertFalse(stranger)
+        self.assertEqual(len(colors), 2)
+
+    def test_fresh_request_bypasses_cache(self):
+        self._run(_faces(400), 0.0)
+        _, _, _, _, fresh = self._run(_faces(400), 0.05, fresh=True)
+        self.assertTrue(fresh)
+        self.assertEqual(self.recognizer.calls, 2)
+
+    def test_new_owner_template_invalidates_cache(self):
+        self._run(_faces(400), 0.0)
+        self.worker.set_guard(True, owner_features=[np.ones(1, np.float32)])
+        _, _, _, _, fresh = self._run(_faces(400), 0.05)
+        self.assertTrue(fresh)
+
+    def test_result_from_old_template_is_not_cached(self):
+        original = self.worker._analyze
+
+        def analyze_while_template_changes(*args):
+            result = original(*args)
+            self.worker.set_guard(True, owner_features=[np.ones(1, np.float32)])
+            return result
+
+        self.worker._analyze = analyze_while_template_changes
+        self._run(_faces(400), 0.0)
+        self.worker._analyze = original
+        _, _, _, _, fresh = self._run(_faces(400), 0.05)
+        self.assertTrue(fresh)
+
+    def test_cached_box_colors_follow_faces_when_order_swaps(self):
+        from privacy_guard.detection import CameraWorker
+
+        _, _, colors, _, _ = self._run(_faces(100, 400), 0.0)
+        self.assertEqual(colors, [CameraWorker._OWNER_COLOR, CameraWorker._GUEST_COLOR])
+        _, _, colors, _, fresh = self._run(_faces(405, 102), 0.1)
+        self.assertFalse(fresh)
+        self.assertEqual(colors, [CameraWorker._GUEST_COLOR, CameraWorker._OWNER_COLOR])
+
+
+class _FakeCapture:
+    def __init__(self, worker, frames):
+        self.worker = worker
+        self.left = frames
+
+    def set(self, *_):
+        return True
+
+    def read(self):
+        if self.left <= 0:
+            self.worker.requestInterruption()
+            return False, None
+        self.left -= 1
+        time.sleep(0.06)  # slow camera + detection: ~6 fps instead of 10
+        return True, np.full((480, 640, 3), 90, np.uint8)
+
+    def release(self):
+        pass
+
+
+class _FakeCounter:
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    def detect(self, frame):
+        return _faces(400)  # one stranger alone
+
+
+class WorkerRunLoopTests(unittest.TestCase):
+    def test_analysis_every_frame_throttled_sface_and_real_time_clip(self):
+        import tempfile
+        from unittest.mock import patch
+
+        from PySide6.QtCore import Qt
+
+        from privacy_guard.detection import CameraWorker
+
+        worker = CameraWorker(0, MODEL)
+        recognizer = _FakeRecognizer()
+        worker._load_recognizer = lambda: recognizer
+        worker.set_guard(True, owner_features=[np.ones(1, np.float32)])
+        analyses, frames = [], []
+        worker.analysis.connect(
+            lambda owner, stranger, ts: analyses.append((owner, stranger, ts)),
+            Qt.DirectConnection,
+        )
+        worker.frame_ready.connect(
+            lambda img, count, ts: frames.append(ts), Qt.DirectConnection
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            worker.set_camera_recording(True, Path(tmp))
+            worker._open_camera = lambda: _FakeCapture(worker, 20)
+            with patch("privacy_guard.detection.FaceCounter", _FakeCounter):
+                worker.start()
+                self.assertTrue(worker.wait(15000))
+            self.assertEqual(len(frames), 20)
+            self.assertEqual(len(analyses), 20)  # analysis on every frame
+            self.assertTrue(all(a[:2] == (False, True) for a in analyses))
+            span = frames[-1] - frames[0]
+            expected_runs = span / worker.identify_interval + 1
+            self.assertLessEqual(recognizer.calls, expected_runs + 1)
+            self.assertLess(recognizer.calls, 20)
+            # Camera clip is padded to real time: ~10 fps over the span.
+            capture = cv2.VideoCapture(str(Path(tmp) / "camera.mp4"))
+            count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+            capture.release()
+            self.assertAlmostEqual(count, round(span * 10) + 1, delta=2)
+            self.assertGreater(count, 20)
+
+
 class OptionalRealImageTests(unittest.TestCase):
     def test_zero_one_and_two_real_faces(self) -> None:
         if not FACE_FIXTURE:
