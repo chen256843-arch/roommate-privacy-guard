@@ -134,6 +134,7 @@ DEFAULT_SETTINGS = {
     "auto_close_owner": True,  # close the blackout once only the owner remains
     "guard_snapshot": True,    # unattended trigger: snapshot first, then record
     "auto_merge": True,        # merge camera+screen+audio into one video after recording
+    "theme": "light",          # UI colour theme: light / graphite / fluent
     "guard_enabled": False,
     "rearm_seconds": 60.0,
     "recordings_dir": "",  # empty -> RECORDINGS_DIR

@@ -17,7 +17,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
-    QHBoxLayout, QVBoxLayout, QComboBox, QDoubleSpinBox,
+    QHBoxLayout, QVBoxLayout, QComboBox, QDoubleSpinBox, QAbstractButton,
+    QAbstractSpinBox, QToolButton,
     QSystemTrayIcon, QMenu, QStackedWidget, QSizePolicy, QScrollArea, QFileDialog,
     QInputDialog, QLineEdit, QMessageBox,
 )
@@ -35,45 +36,183 @@ SFACE_MODEL = ROOT / "assets" / "face_recognition_sface_2021dec.onnx"
 
 ENROLL_TARGET = 12  # owner embeddings to collect before guard mode is usable
 
+# ---- colour themes ------------------------------------------------------------
+# Every colour in the UI comes from one of these palettes; ``$name`` tokens in
+# STYLE are replaced by :func:`style_sheet`. The blackout overlay stays pure
+# black in every theme.
+THEMES = {
+    "light": {
+        "label": "浅色 · 清爽蓝",
+        "bg": "#f4f6f9", "sidebar": "#ffffff", "sidebar_border": "#e6e9ef",
+        "card": "#ffffff", "card_border": "#e3e7ee", "row_line": "#eef0f4",
+        "text": "#1d2433", "strong": "#0f1623", "muted": "#566176", "small": "#8790a1",
+        "accent": "#2563eb", "accent_hover": "#1d4fd8", "on_accent": "#ffffff",
+        "accent_fg": "#2563eb", "accent_soft": "#e9f0ff", "accent_soft_border": "#c5d6fd",
+        "button": "#ffffff", "button_border": "#d8dde6", "button_hover": "#f3f5f9", "button_pressed": "#e8ecf2",
+        "disabled_text": "#a6aebb", "disabled_bg": "#f3f4f6", "disabled_border": "#e6e8ec",
+        "input": "#ffffff", "input_border": "#d4dae3", "input_hover": "#b6c0ce",
+        "danger": "#c62828", "danger_bg": "#fff5f5", "danger_border": "#f1c2c2",
+        "rec": "#b42318", "rec_bg": "#fdecec", "rec_border": "#e57373",
+        "scroll": "#c9cfd8", "scroll_hover": "#aab3bf", "menu": "#ffffff", "menu_sel": "#eef3ff",
+        "tooltip": "#1d2433", "tooltip_text": "#ffffff", "switch_off": "#cdd4de", "knob": "#ffffff",
+        "path": "#334155", "path_bg": "#f6f7f9", "status": "#2563eb",
+        "camera": "#11151c", "camera_border": "#dde2e9", "camera_text": "#8790a1",
+        "nav": "#566176", "nav_hover": "#f1f4f8", "arrow": "#7b8494",
+    },
+    "graphite": {
+        "label": "深色 · 石墨",
+        "bg": "#141416", "sidebar": "#19191c", "sidebar_border": "#26262a",
+        "card": "#1d1d21", "card_border": "#2b2b31", "row_line": "#27272c",
+        "text": "#e4e4e8", "strong": "#fafafa", "muted": "#a1a1aa", "small": "#7d7d87",
+        "accent": "#7b88ff", "accent_hover": "#929dff", "on_accent": "#ffffff",
+        "accent_fg": "#9ba5ff", "accent_soft": "#252842", "accent_soft_border": "#3c4274",
+        "button": "#26262b", "button_border": "#36363d", "button_hover": "#2f2f35", "button_pressed": "#222226",
+        "disabled_text": "#5d5d66", "disabled_bg": "#1e1e22", "disabled_border": "#28282d",
+        "input": "#17171a", "input_border": "#36363d", "input_hover": "#4b4b55",
+        "danger": "#ff8f8f", "danger_bg": "#2a1a1c", "danger_border": "#5b2d32",
+        "rec": "#ffb0b0", "rec_bg": "#3a1d21", "rec_border": "#c0505c",
+        "scroll": "#3a3a42", "scroll_hover": "#4d4d57", "menu": "#212125", "menu_sel": "#2d304d",
+        "tooltip": "#2a2a30", "tooltip_text": "#ffffff", "switch_off": "#3b3b43", "knob": "#ffffff",
+        "path": "#d4d4d8", "path_bg": "#17171a", "status": "#9ba5ff",
+        "camera": "#0e0e10", "camera_border": "#2b2b31", "camera_text": "#7d7d87",
+        "nav": "#a1a1aa", "nav_hover": "#212125", "arrow": "#9a9aa4",
+    },
+    "fluent": {
+        "label": "深色 · Windows",
+        "bg": "#202020", "sidebar": "#1b1b1b", "sidebar_border": "#2c2c2c",
+        "card": "#2b2b2b", "card_border": "#363636", "row_line": "#333333",
+        "text": "#f0f0f0", "strong": "#ffffff", "muted": "#c2c2c2", "small": "#999999",
+        "accent": "#4cc2ff", "accent_hover": "#70d0ff", "on_accent": "#002a40",
+        "accent_fg": "#60cdff", "accent_soft": "#2d3a43", "accent_soft_border": "#3e5767",
+        "button": "#373737", "button_border": "#454545", "button_hover": "#3f3f3f", "button_pressed": "#313131",
+        "disabled_text": "#6d6d6d", "disabled_bg": "#2a2a2a", "disabled_border": "#333333",
+        "input": "#1f1f1f", "input_border": "#474747", "input_hover": "#5c5c5c",
+        "danger": "#ff99a4", "danger_bg": "#3a2426", "danger_border": "#6b3a3f",
+        "rec": "#ffb4ab", "rec_bg": "#442726", "rec_border": "#d1605f",
+        "scroll": "#4a4a4a", "scroll_hover": "#5e5e5e", "menu": "#2c2c2c", "menu_sel": "#3a3a3a",
+        "tooltip": "#2c2c2c", "tooltip_text": "#ffffff", "switch_off": "#4a4a4a", "knob": "#ffffff",
+        "path": "#e0e0e0", "path_bg": "#1f1f1f", "status": "#60cdff",
+        "camera": "#141414", "camera_border": "#363636", "camera_text": "#999999",
+        "nav": "#c2c2c2", "nav_hover": "#2a2a2a", "arrow": "#b0b0b0",
+    },
+}
+DEFAULT_THEME = "light"
+_theme_name = DEFAULT_THEME
+
+
+def theme() -> dict:
+    return THEMES[_theme_name]
+
+
+def current_theme() -> str:
+    return _theme_name
+
+
+def set_theme(name: str) -> str:
+    """Select a palette (unknown names fall back to the default)."""
+    global _theme_name
+    _theme_name = name if name in THEMES else DEFAULT_THEME
+    return _theme_name
+
+
 STYLE = """
-QWidget { color: #e7edf2; font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-size: 13px; }
-QMainWindow, QWidget#root, QWidget#page { background: #10151d; }
-QScrollBar:vertical { background: #10151d; width: 10px; margin: 0; }
-QScrollBar:horizontal { background: #10151d; height: 10px; margin: 0; }
-QScrollBar::handle { background: #3c4c60; border-radius: 5px; min-width: 24px; min-height: 24px; }
+QWidget { color: $text; font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-size: 13px; }
+QMainWindow, QWidget#root, QWidget#page { background: $bg; }
+QScrollArea { background: $bg; border: 0; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle { background: $scroll; border-radius: 4px; min-width: 24px; min-height: 24px; }
+QScrollBar::handle:hover { background: $scroll_hover; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-QFrame#sidebar { background: #141c26; border-right: 1px solid #25303d; }
-QFrame#card { background: #18212d; border: 1px solid #2b3746; border-radius: 14px; }
-QFrame#inner { background: #111923; border: 1px solid #2b3746; border-radius: 10px; }
+QFrame#sidebar { background: $sidebar; border-right: 1px solid $sidebar_border; }
+QFrame#card { background: $card; border: 1px solid $card_border; border-radius: 14px; }
+QFrame#row { border: 0; border-top: 1px solid $row_line; background: transparent; }
+QFrame#rowfirst { border: 0; background: transparent; }
+QFrame#divider { background: $row_line; border: 0; max-height: 1px; min-height: 1px; }
 QLabel { background: transparent; }
-QLabel#muted { color: #a0afbf; }
-QLabel#small { color: #8b9aaa; font-size: 11px; }
-QLabel#eyebrow { color: #69d7bd; font-size: 11px; font-weight: 600; }
-QLabel#heading { font-size: 25px; font-weight: 700; }
-QLabel#number { font-size: 38px; font-weight: 700; }
-QLabel#status { color: #6cdac0; font-size: 20px; font-weight: 600; }
-QLabel#rec { color: #f08a8a; font-size: 13px; font-weight: 600; }
-QLabel#error { color: #f08a8a; font-size: 12px; }
-QLabel#path { color: #cfe3dc; background: #111923; border: 1px solid #2b3746; border-radius: 7px; padding: 8px 10px; }
-QPushButton { background: #243142; border: 1px solid #39485b; border-radius: 8px; padding: 11px 16px; font-weight: 600; }
-QPushButton:hover { background: #304056; }
-QPushButton:pressed { background: #1e2b39; }
-QPushButton:disabled { color: #607082; background: #1b2633; border-color: #263443; }
-QPushButton#primary { background: #6fdfc0; color: #102821; border: 0; }
-QPushButton#primary:hover { background: #92edd2; }
-QPushButton#primary:disabled { background: #315b51; color: #90aaa2; }
-QPushButton#toggle { background: #1b2633; border: 1px solid #334256; text-align: left; padding-left: 14px; }
-QPushButton#toggle:checked { background: #244b44; border: 1px solid #4fb89b; color: #9cf0d8; }
-QPushButton#toggle:disabled { color: #566573; }
-QPushButton#nav { border: 0; text-align: left; background: transparent; color: #a3b3c4; padding: 13px; }
-QPushButton#nav:checked { background: #253a3b; color: #84e1cb; }
-QPushButton#quiet { background: transparent; border: 0; color: #adbcca; }
-QComboBox, QDoubleSpinBox { background: #111923; border: 1px solid #38495b; border-radius: 7px; padding: 8px 10px; min-height: 20px; }
-QComboBox:disabled, QDoubleSpinBox:disabled { color: #738294; }
-QComboBox QAbstractItemView { background: #1b2836; selection-background-color: #34524e; }
-QToolTip { background: #243344; color: white; border: 1px solid #4a5d71; padding: 8px; }
+QLabel#muted { color: $muted; }
+QLabel#small { color: $small; font-size: 12px; }
+QLabel#eyebrow { color: $accent_fg; font-size: 11px; font-weight: 700; letter-spacing: 1px; }
+QLabel#brand { color: $strong; font-size: 23px; font-weight: 700; }
+QLabel#heading { color: $strong; font-size: 24px; font-weight: 700; }
+QLabel#section { font-size: 15px; font-weight: 700; color: $strong; }
+QLabel#rowtitle { font-size: 13px; color: $text; }
+QLabel#number { color: $strong; font-size: 36px; font-weight: 700; }
+QLabel#status { color: $status; font-size: 20px; font-weight: 700; }
+QLabel#rec { color: $rec; font-size: 13px; font-weight: 600; }
+QLabel#error { color: $danger; font-size: 12px; }
+QLabel#path { color: $path; background: $path_bg; border: 1px solid $card_border; border-radius: 8px; padding: 8px 10px; }
+QLabel#link { color: $accent_fg; }
+QPushButton, QToolButton { background: $button; border: 1px solid $button_border; border-radius: 8px; padding: 9px 16px; font-weight: 600; color: $text; }
+QPushButton:hover, QToolButton:hover { background: $button_hover; }
+QPushButton:pressed, QToolButton:pressed { background: $button_pressed; }
+QPushButton:disabled, QToolButton:disabled { color: $disabled_text; background: $disabled_bg; border-color: $disabled_border; }
+QToolButton::menu-indicator { image: none; width: 0; }
+QPushButton#primary { background: $accent; color: $on_accent; border: 0; font-size: 14px; }
+QPushButton#primary:hover { background: $accent_hover; }
+QPushButton#primary:disabled { background: $disabled_bg; color: $disabled_text; }
+QPushButton#action { padding: 10px 8px; }
+QPushButton#action:checked { background: $rec_bg; border: 1px solid $rec_border; color: $rec; }
+QPushButton#chip { padding: 5px 12px; border-radius: 13px; font-size: 12px; background: $accent_soft; border: 1px solid $accent_soft_border; color: $accent_fg; }
+QPushButton#link { background: transparent; border: 0; color: $accent_fg; padding: 4px 6px; font-weight: 600; }
+QPushButton#link:hover { text-decoration: underline; }
+QPushButton#link:disabled { color: $disabled_text; }
+QPushButton#danger { background: $danger_bg; border: 1px solid $danger_border; color: $danger; }
+QPushButton#step { padding: 0; font-size: 16px; font-weight: 600; border-radius: 8px; min-width: 32px; max-width: 32px; min-height: 34px; max-height: 34px; }
+QPushButton#nav { border: 0; text-align: left; background: transparent; color: $nav; padding: 12px 14px; border-radius: 8px; }
+QPushButton#nav:hover { background: $nav_hover; color: $text; }
+QPushButton#nav:checked { background: $accent_soft; color: $accent_fg; }
+QPushButton#quiet { background: transparent; border: 0; color: $muted; }
+QPushButton#quiet:hover { color: $text; }
+QComboBox, QDoubleSpinBox { background: $input; border: 1px solid $input_border; border-radius: 8px; padding: 7px 10px; min-height: 20px; color: $text; }
+QComboBox:hover, QDoubleSpinBox:hover { border-color: $input_hover; }
+QComboBox:focus, QDoubleSpinBox:focus { border-color: $accent; }
+QComboBox:disabled, QDoubleSpinBox:disabled { color: $disabled_text; background: $disabled_bg; }
+QComboBox { padding-right: 28px; }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 26px; border: 0; background: transparent; }
+QComboBox QAbstractItemView { background: $menu; border: 1px solid $button_border; selection-background-color: $menu_sel; selection-color: $text; outline: 0; padding: 4px; }
+QMenu { background: $menu; border: 1px solid $button_border; border-radius: 8px; padding: 6px; }
+QMenu::item { padding: 8px 22px; border-radius: 6px; color: $text; }
+QMenu::item:selected { background: $menu_sel; }
+QToolTip { background: $tooltip; color: $tooltip_text; border: 1px solid $button_border; padding: 8px; }
 """
+
+
+def _arrow_png(color: str) -> str:
+    """Draw the combo-box arrow once into the temp folder; '' if impossible."""
+    import tempfile
+
+    import cv2
+
+    try:
+        path = Path(tempfile.gettempdir()) / "PrivacyGuard-ui" / f"arrow-{color.lstrip('#')}.png"
+        if not path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            red, green, blue = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+            image = np.zeros((24, 40, 4), np.uint8)  # drawn at 2x, shown at 10x6
+            points = np.array([[6, 6], [34, 6], [20, 19]], np.int32)
+            cv2.fillPoly(image, [points], (blue, green, red, 255), cv2.LINE_AA)
+            ok, data = cv2.imencode(".png", image)
+            if not ok:
+                return ""
+            path.write_bytes(data.tobytes())
+        return path.as_posix()
+    except Exception:
+        return ""
+
+
+def style_sheet() -> str:
+    """STYLE with the current theme's colours filled in."""
+    palette = theme()
+    sheet = STYLE
+    # Longest names first so "$accent_hover" is not eaten by "$accent".
+    for key in sorted(palette, key=len, reverse=True):
+        sheet = sheet.replace("$" + key, palette[key])
+    arrow = _arrow_png(palette["arrow"])
+    if arrow:
+        sheet += f"QComboBox::down-arrow {{ image: url({arrow}); width: 10px; height: 6px; margin-right: 10px; }}\n"
+    return sheet
 
 
 def label(text: str, name: str = "", wrap: bool = False) -> QLabel:
@@ -90,12 +229,44 @@ def card() -> QFrame:
     return frame
 
 
-def toggle(text: str) -> QPushButton:
-    button = QPushButton(text)
-    button.setObjectName("toggle")
-    button.setCheckable(True)
-    button.setMinimumHeight(40)
-    return button
+class Switch(QAbstractButton):
+    """A compact on/off slider; checkable, emits ``clicked`` like a button."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFixedSize(44, 24)
+
+    def sizeHint(self):
+        return QSize(44, 24)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on, enabled = self.isChecked(), self.isEnabled()
+        palette = theme()
+        track = QColor(palette["accent"] if on else palette["switch_off"])
+        if not enabled:
+            track.setAlpha(110)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(self.rect(), 12, 12)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(palette["accent_hover"]), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 12, 12)
+            painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(palette["knob"] if enabled else palette["disabled_text"]))
+        painter.drawEllipse(self.width() - 21 if on else 3, 3, 18, 18)
+        painter.end()
+
+
+def divider() -> QFrame:
+    line = QFrame()
+    line.setObjectName("divider")
+    return line
 
 
 def make_icon() -> QIcon:
@@ -103,7 +274,7 @@ def make_icon() -> QIcon:
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setBrush(QColor("#6fdfc0"))
+    p.setBrush(QColor(theme()["accent"]))
     p.setPen(Qt.PenStyle.NoPen)
     from PySide6.QtGui import QPainterPath
     path = QPainterPath()
@@ -115,7 +286,7 @@ def make_icon() -> QIcon:
     path.lineTo(10, 14)
     path.closeSubpath()
     p.drawPath(path)
-    p.setPen(QPen(QColor("#122c26"), 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setPen(QPen(QColor(theme()["on_accent"]), 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     p.drawLine(22, 31, 29, 38)
     p.drawLine(29, 38, 42, 24)
     p.end()
@@ -129,8 +300,14 @@ class CameraView(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(420, 300)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setStyleSheet("background: #0d141e; border: 1px solid #2c3a4c; border-radius: 12px; color: #899bad;")
+        self.apply_theme()
         self.set_idle()
+
+    def apply_theme(self):
+        palette = theme()
+        self.setStyleSheet(
+            f"background: {palette['camera']}; border: 1px solid {palette['camera_border']}; "
+            f"border-radius: 12px; color: {palette['camera_text']};")
 
     def set_idle(self, message="摄像头尚未开启\n\n点击「开始监测」启用本地检测"):
         self.source = None
@@ -316,6 +493,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = storage.load_settings()
+        set_theme(self.settings.get("theme", DEFAULT_THEME))
         self.worker = None
         self.active = False
         self.closing = False
@@ -385,8 +563,7 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(196)
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(20, 30, 20, 24)
-        brand = label("隐私卫士")
-        brand.setStyleSheet("font-size: 23px; font-weight: 700;")
+        brand = label("隐私卫士", "brand")
         side.addWidget(brand)
         side.addWidget(label("PRIVACY GUARD", "eyebrow"))
         side.addSpacing(37)
@@ -408,7 +585,7 @@ class MainWindow(QMainWindow):
             side.addWidget(label("●  便携模式", "eyebrow"))
             side.addWidget(label("数据保存在程序目录的\ndata 文件夹", "small", True))
         side.addSpacing(20)
-        side.addWidget(label("v2.6 · YuNet + SFace", "small"))
+        side.addWidget(label("v2.7 · YuNet + SFace", "small"))
         shell.addWidget(sidebar)
         self.pages = QStackedWidget()
         shell.addWidget(self.pages, 1)
@@ -417,7 +594,6 @@ class MainWindow(QMainWindow):
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)
-            scroll.setStyleSheet("QScrollArea { background: #10151d; border: 0; }")
             scroll.setWidget(page)
             self.pages.addWidget(scroll)
         for index, button in enumerate(self.nav_buttons):
@@ -510,65 +686,97 @@ class MainWindow(QMainWindow):
         foot_layout.setContentsMargins(17, 13, 17, 13)
         foot_layout.addWidget(label("i", "eyebrow"))
         foot_layout.addSpacing(7)
-        foot_layout.addWidget(label("黑屏时：按 Esc 撤防（需手动重新布防），按其他任意键暂离并在设定时间后自动布防。\n录像为无感模式，不在桌面显示任何提示；文件带时间戳，仅保存在本机。", "muted", True), 1)
+        foot_layout.addWidget(label("黑屏时按 Esc 撤防（需手动重新布防），按其他任意键暂离、到时自动布防。录像为无感模式，文件带时间戳，仅存本机。", "muted", True), 1)
         content.addWidget(foot)
         return page
 
     def build_controls(self):
         controls = card()
-        controls.setFixedWidth(286)
-        settings = QVBoxLayout(controls)
-        settings.setContentsMargins(19, 18, 19, 18)
-        settings.setSpacing(10)
+        controls.setFixedWidth(300)
+        box = QVBoxLayout(controls)
+        box.setContentsMargins(20, 18, 20, 16)
+        box.setSpacing(10)
 
-        settings.addWidget(label("监测"))
-        settings.addWidget(label("摄像头", "muted"))
+        box.addWidget(label("监测", "section"))
         self.camera_combo = QComboBox()
         for i in range(5):
             self.camera_combo.addItem(f"摄像头 {i}" + ("（默认）" if i == 0 else ""), i)
         self.camera_combo.setCurrentIndex(int(self.settings.get("camera_index", 0)) % 5)
-        settings.addWidget(self.camera_combo)
-
-        settings.addSpacing(6)
-        settings.addWidget(label("布防", "eyebrow"))
-        self.arm_label = label("布防中", "muted", True)
-        settings.addWidget(self.arm_label)
-        self.rearm_button = QPushButton("重新布防")
-        self.rearm_button.clicked.connect(self.manual_arm)
-        settings.addWidget(self.rearm_button)
-
-        settings.addSpacing(6)
-        settings.addWidget(label("卫兵模式（本人识别）", "eyebrow"))
-        self.enroll_button = QPushButton("录入本人面孔")
-        self.enroll_button.clicked.connect(self.start_enroll)
-        settings.addWidget(self.enroll_button)
-        self.enroll_status = label("", "small", True)
-        settings.addWidget(self.enroll_status)
-        self.guard_toggle = toggle("卫兵模式：非本人独自在前即录像")
-        self.guard_toggle.clicked.connect(self.on_guard_toggled)
-        settings.addWidget(self.guard_toggle)
-
-        settings.addSpacing(6)
-        settings.addWidget(label("快捷操作", "eyebrow"))
-        self.manual_rec_toggle = toggle("手动录像（摄像头＋屏幕）")
-        self.manual_rec_toggle.clicked.connect(self.on_manual_rec_toggled)
-        settings.addWidget(self.manual_rec_toggle)
-        self.snap_button = QPushButton("立即抓拍")
-        self.snap_button.clicked.connect(self.manual_snapshot)
-        settings.addWidget(self.snap_button)
-        settings.addWidget(label("置信度、录像停止、录音、抓拍与保存位置见「录像与设置」页。", "small", True))
-
-        settings.addSpacing(8)
+        box.addWidget(self.camera_combo)
         self.start_button = QPushButton("开始监测")
         self.start_button.setObjectName("primary")
-        self.start_button.setMinimumHeight(43)
+        self.start_button.setMinimumHeight(46)
         self.start_button.clicked.connect(self.toggle_monitoring)
-        settings.addWidget(self.start_button)
-        self.test_button = QPushButton("测试黑屏提示")
+        box.addWidget(self.start_button)
+
+        # Arm state and its one action share a row; the button only shows
+        # when there is something to do (disarmed or away).
+        box.addSpacing(4)
+        box.addWidget(divider())
+        arm_row = QHBoxLayout()
+        arm_text = QVBoxLayout()
+        arm_text.setSpacing(2)
+        arm_text.addWidget(label("布防", "rowtitle"))
+        self.arm_label = label("布防中", "small", True)
+        arm_text.addWidget(self.arm_label)
+        arm_row.addLayout(arm_text, 1)
+        self.rearm_button = QPushButton("重新布防")
+        self.rearm_button.setObjectName("chip")
+        self.rearm_button.clicked.connect(self.manual_arm)
+        arm_row.addWidget(self.rearm_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.addLayout(arm_row)
+
+        # Guard mode: one switch, with enrolling as a small link beside it.
+        box.addWidget(divider())
+        guard_row = QHBoxLayout()
+        guard_text = QVBoxLayout()
+        guard_text.setSpacing(2)
+        guard_title = QHBoxLayout()
+        guard_title.setSpacing(4)
+        guard_title.addWidget(label("卫兵模式", "rowtitle"))
+        self.enroll_button = QPushButton("录入面孔")
+        self.enroll_button.setObjectName("link")
+        self.enroll_button.setToolTip("录入本人面孔（需先开始监测，约 15 秒）")
+        self.enroll_button.clicked.connect(self.start_enroll)
+        guard_title.addWidget(self.enroll_button)
+        guard_title.addStretch()
+        guard_text.addLayout(guard_title)
+        self.enroll_status = label("", "small", True)
+        guard_text.addWidget(self.enroll_status)
+        guard_row.addLayout(guard_text, 1)
+        self.guard_toggle = Switch()
+        self.guard_toggle.setToolTip("只有一个非本人独自在屏幕前时，先抓拍再录摄像头＋屏幕")
+        self.guard_toggle.clicked.connect(self.on_guard_toggled)
+        guard_row.addWidget(self.guard_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.addLayout(guard_row)
+
+        box.addWidget(divider())
+        box.addWidget(label("快捷操作", "rowtitle"))
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.manual_rec_toggle = QPushButton("手动录像")
+        self.manual_rec_toggle.setObjectName("action")
+        self.manual_rec_toggle.setCheckable(True)
+        self.manual_rec_toggle.setToolTip("摄像头＋屏幕，再点一次停止")
+        self.manual_rec_toggle.toggled.connect(self._refresh_manual_rec_text)
+        self.manual_rec_toggle.clicked.connect(self.on_manual_rec_toggled)
+        actions.addWidget(self.manual_rec_toggle, 1)
+        self.snap_button = QPushButton("立即抓拍")
+        self.snap_button.setObjectName("action")
+        self.snap_button.setToolTip("摄像头照片（监测中）＋屏幕截图")
+        self.snap_button.clicked.connect(self.manual_snapshot)
+        actions.addWidget(self.snap_button, 1)
+        box.addLayout(actions)
+        self.test_button = QPushButton("预览黑屏效果")
+        self.test_button.setObjectName("link")
+        self.test_button.setToolTip("显示一次全屏黑屏提示，按任意键关闭")
         self.test_button.clicked.connect(lambda: self.show_alert(2, is_test=True))
-        settings.addWidget(self.test_button)
-        settings.addStretch()
+        box.addWidget(self.test_button, 0, Qt.AlignmentFlag.AlignLeft)
+        box.addStretch()
         return controls
+
+    def _refresh_manual_rec_text(self, checked):
+        self.manual_rec_toggle.setText("停止录像" if checked else "手动录像")
 
     def _spin(self, value, low, high, step, decimals, handler, suffix=""):
         spin = QDoubleSpinBox()
@@ -581,191 +789,209 @@ class MainWindow(QMainWindow):
         spin.valueChanged.connect(handler)
         return spin
 
-    def _field(self, text, widget):
-        box = QVBoxLayout()
-        box.setSpacing(4)
-        box.addWidget(label(text, "muted"))
-        box.addWidget(widget)
-        return box
+    def _stepper(self, spin):
+        """Wrap a spin box with large − / + buttons (replaces tiny arrows)."""
+        spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        spin.setFixedWidth(104)
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        for text, step in (("−", spin.stepDown), ("+", spin.stepUp)):
+            button = QPushButton(text)
+            button.setObjectName("step")
+            button.setAutoRepeat(True)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.clicked.connect(step)
+            if text == "−":
+                row.addWidget(button)
+                row.addWidget(spin)
+            else:
+                row.addWidget(button)
+        spin.holder = holder
+        return holder
+
+    def _combo(self, items, handler, width=200):
+        combo = QComboBox()
+        for text, value in items:
+            combo.addItem(text, value)
+        combo.setFixedWidth(width)
+        combo.activated.connect(handler)  # user choice only, not programmatic
+        return combo
+
+    def _section(self, parent_layout, title, subtitle="", action=None):
+        """A settings card with a header; returns the layout rows go into."""
+        frame = card()
+        outer = QVBoxLayout(frame)
+        outer.setContentsMargins(22, 18, 22, 10)
+        outer.setSpacing(0)
+        head = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(3)
+        titles.addWidget(label(title, "section"))
+        if subtitle:
+            titles.addWidget(label(subtitle, "small", True))
+        head.addLayout(titles, 1)
+        if action is not None:
+            head.addWidget(action, 0, Qt.AlignmentFlag.AlignTop)
+        outer.addLayout(head)
+        outer.addSpacing(8)
+        rows = QVBoxLayout()
+        rows.setSpacing(0)
+        outer.addLayout(rows)
+        parent_layout.addWidget(frame)
+        rows._count = 0
+        return rows
+
+    def _row(self, rows, title, hint="", control=None, hint_label=None):
+        """Title + one-line hint on the left, the control on the right."""
+        row = QFrame()
+        row.setObjectName("row" if rows._count else "rowfirst")
+        rows._count += 1
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 12, 0, 12)
+        line.setSpacing(18)
+        texts = QVBoxLayout()
+        texts.setSpacing(3)
+        texts.addWidget(label(title, "rowtitle"))
+        if hint_label is not None:
+            texts.addWidget(hint_label)
+        elif hint:
+            texts.addWidget(label(hint, "small", True))
+        line.addLayout(texts, 1)
+        if control is not None:
+            line.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        rows.addWidget(row)
+        return row
 
     def build_media(self):
         page = QWidget()
         box = QVBoxLayout(page)
-        box.setContentsMargins(30, 27, 30, 22)
+        box.setContentsMargins(30, 27, 30, 26)
         box.setSpacing(16)
         box.addWidget(label("录像与设置", "heading"))
-        box.addWidget(label("可调参数与录像/抓拍选项都在这里；录像和抓拍分开存放，全部只保存在本机。", "muted"))
+        box.addWidget(label("所有可调参数都在这里；录像和抓拍分开存放，全部只保存在本机。", "muted"))
+        box.addSpacing(2)
 
-        # --- detection & arming knobs ---
-        detect_card = card()
-        detect = QVBoxLayout(detect_card)
-        detect.setContentsMargins(20, 16, 20, 16)
-        detect.setSpacing(10)
-        detect.addWidget(label("检测与布防", "eyebrow"))
-        grid = QHBoxLayout()
-        grid.setSpacing(16)
-        self.duration_combo = QComboBox()
-        for text, value in [("0.8 秒 · 灵敏", 0.8), ("1.5 秒 · 标准", 1.5), ("2.5 秒 · 稳定", 2.5)]:
-            self.duration_combo.addItem(text, value)
+        # --- detection & blackout ---
+        rows = self._section(box, "检测与黑屏", "置信度与提示时长在下次「开始监测」时生效，其余即时生效。")
+        self.duration_combo = self._combo(
+            [("0.8 秒 · 灵敏", 0.8), ("1.5 秒 · 标准", 1.5), ("2.5 秒 · 稳定", 2.5)],
+            lambda *_: self.save_current_settings())
         target = float(self.settings.get("confirm_seconds", 0.8))
         for index in range(self.duration_combo.count()):
             if abs(self.duration_combo.itemData(index) - target) < 1e-6:
                 self.duration_combo.setCurrentIndex(index)
-        grid.addLayout(self._field("多人持续多久后提示", self.duration_combo), 1)
+        self._row(rows, "多人持续多久后提示", "两张及以上人脸持续这么久才黑屏", self.duration_combo)
         self.confidence = self._spin(
             float(self.settings.get("confidence", 0.80)), 0.60, 0.95, 0.05, 2, self.on_confidence_changed)
         self.confidence.setToolTip("数值越高，误报越少，也可能漏检。默认 0.80。")
-        grid.addLayout(self._field("检测置信度", self.confidence), 1)
+        self._row(rows, "检测置信度", "越高越不易误报，也更可能漏检；默认 0.80",
+                  self._stepper(self.confidence))
         self.rearm_spin = self._spin(self.rearm_seconds, 5.0, 1800.0, 10.0, 0, self.on_rearm_changed, " 秒")
-        grid.addLayout(self._field("黑屏暂离后自动布防", self.rearm_spin), 1)
-        detect.addLayout(grid)
-        self.autoclose_toggle = toggle("人走后只剩本人时自动关闭黑屏")
+        self._row(rows, "暂离后自动布防", "黑屏时按 Esc 以外的键暂离，过这么久自动恢复",
+                  self._stepper(self.rearm_spin))
+        self.autoclose_toggle = Switch()
         self.autoclose_toggle.clicked.connect(self.on_autoclose_toggled)
-        detect.addWidget(self.autoclose_toggle)
-        detect.addWidget(label(
-            "置信度与提示时长在下次「开始监测」时生效；自动布防时间即时生效。"
-            "自动关闭需已录入本人面孔：其他人离开、画面中只剩被识别为本人的一人并持续约 1.5 秒后关闭；"
-            "若只剩陌生人或无人，黑屏保持。", "small", True))
-        box.addWidget(detect_card)
+        self._row(rows, "人走后只剩本人时自动关闭黑屏",
+                  "需已录入本人面孔；只剩本人约 1.5 秒后关闭，只剩陌生人或无人时保持",
+                  self.autoclose_toggle)
 
-        row = QHBoxLayout()
-        row.setSpacing(16)
-        rec_card = card()
-        rec = QVBoxLayout(rec_card)
-        rec.setContentsMargins(20, 16, 20, 16)
-        rec.setSpacing(10)
-        rec.addWidget(label("无感录像", "eyebrow"))
-        self.auto2p_toggle = toggle("检测到两人自动录像（摄像头）")
-        self.auto2p_toggle.clicked.connect(self.on_auto2p_toggled)
-        rec.addWidget(self.auto2p_toggle)
-        self.screen2p_toggle = toggle("两人时同时录屏")
-        self.screen2p_toggle.clicked.connect(self.on_screen2p_toggled)
-        rec.addWidget(self.screen2p_toggle)
-        self.audio_toggle = toggle("录像时同时录音（麦克风）")
+        # --- recording ---
+        rows = self._section(box, "无感录像", "卫兵模式与手动录像始终录摄像头＋屏幕；录像期间桌面不显示任何提示。")
+        self.rec2p_combo = self._combo(
+            [("关闭", "off"), ("仅摄像头", "camera"), ("摄像头＋屏幕", "camera_screen")],
+            self.on_rec2p_mode_changed)
+        self._row(rows, "检测到两人时自动录像", "人数达到两人约 0.6 秒后开始", self.rec2p_combo)
+        self.audio_toggle = Switch()
         self.audio_toggle.clicked.connect(self.on_audio_toggled)
-        rec.addWidget(self.audio_toggle)
-        stops = QHBoxLayout()
-        stops.setSpacing(14)
+        self._row(rows, "录像时同时录音", "麦克风，保存为同一文件夹的 audio.wav；首次需在 Windows 设置中允许",
+                  self.audio_toggle)
         self.rec2p_off_spin = self._spin(self.record_2p_off, 0.5, 60.0, 0.5, 1, self.on_rec2p_off_changed, " 秒")
-        self.rec2p_off_spin.setToolTip("人数少于两人持续这么久后，停止两人录像。")
-        stops.addLayout(self._field("两人录像停止延迟", self.rec2p_off_spin), 1)
+        self._row(rows, "两人录像停止延迟", "人数少于两人持续这么久后停止",
+                  self._stepper(self.rec2p_off_spin))
         self.guard_off_spin = self._spin(self.guard_off, 0.5, 120.0, 0.5, 1, self.on_guard_off_changed, " 秒")
-        self.guard_off_spin.setToolTip("独自陌生人消失持续这么久后，停止卫兵录像。")
-        stops.addLayout(self._field("卫兵录像停止延迟", self.guard_off_spin), 1)
-        rec.addLayout(stops)
-        lengths = QHBoxLayout()
-        lengths.setSpacing(14)
+        self._row(rows, "卫兵录像停止延迟", "独自陌生人消失持续这么久后停止",
+                  self._stepper(self.guard_off_spin))
         self.max_seg_spin = self._spin(self.max_segment_min, 0.0, 240.0, 5.0, 0, self.on_max_segment_changed, " 分钟")
         self.max_seg_spin.setSpecialValueText("不限")
-        self.max_seg_spin.setToolTip("录像达到该时长自动新建文件分段，避免单个文件过大。0 为不限。")
-        lengths.addLayout(self._field("单段最长录像", self.max_seg_spin), 1)
+        self._row(rows, "单段最长录像", "超过后自动另起一个文件，避免单个文件过大",
+                  self._stepper(self.max_seg_spin))
         self.manual_stop_spin = self._spin(self.manual_stop_min, 0.0, 240.0, 5.0, 0, self.on_manual_stop_changed, " 分钟")
         self.manual_stop_spin.setSpecialValueText("手动")
-        self.manual_stop_spin.setToolTip("手动录像达到该时长自动停止。0 为一直录到再次点击。")
-        lengths.addLayout(self._field("手动录像自动停止", self.manual_stop_spin), 1)
-        rec.addLayout(lengths)
-        self.merge_toggle = toggle("录像结束后合成一个视频（画中画＋录音）")
+        self._row(rows, "手动录像自动停止", "「手动」为一直录到再次点击",
+                  self._stepper(self.manual_stop_spin))
+
+        # --- merging into one video ---
+        rows = self._section(box, "合成一个视频",
+                             "屏幕铺满、摄像头在右下角，按录制时间对齐录音；检查无误后原文件移入回收站"
+                             "（U 盘、网络位置没有回收站，原文件保留）。")
+        self.merge_toggle = Switch()
         self.merge_toggle.clicked.connect(self.on_merge_toggled)
-        rec.addWidget(self.merge_toggle)
-        merge_row = QHBoxLayout()
-        self.merge_status = label("", "muted", True)
-        merge_row.addWidget(self.merge_status, 1)
-        self.merge_button = QPushButton("合成已有录像…")
-        self.merge_button.setToolTip("选择一个录像文件夹（或整个录像保存位置）补做合成。")
+        self._row(rows, "录像结束后自动合成", "在后台生成同一文件夹内的「合成.mp4」", self.merge_toggle)
+        self.merge_status = label("", "small", True)
+        self.merge_button = QPushButton("选择文件夹…")
+        self.merge_button.setToolTip("选择一个录像文件夹，或整个录像保存位置一次补完。")
         self.merge_button.clicked.connect(self.choose_merge_folder)
-        merge_row.addWidget(self.merge_button)
-        rec.addLayout(merge_row)
-        rec.addWidget(label(
-            "卫兵模式与手动录像始终录摄像头＋屏幕；录音保存为同一文件夹内的 audio.wav，"
-            "约在录像开始 0.5 秒后接入。首次使用请在 Windows 设置中允许访问麦克风。"
-            "合成在后台进行：屏幕铺满、摄像头在右下角，按录制时间对齐录音，生成同一文件夹内的「合成.mp4」；"
-            "检查无误后原来的 camera.mp4 / screen.mp4 / audio.wav 移入回收站（U 盘、网络位置没有回收站，原文件保留）。",
-            "small", True))
-        rec.addStretch()
-        row.addWidget(rec_card, 1)
+        self._row(rows, "合成已有录像", control=self.merge_button, hint_label=self.merge_status)
 
-        snap_card = card()
-        snap = QVBoxLayout(snap_card)
-        snap.setContentsMargins(20, 16, 20, 16)
-        snap.setSpacing(10)
-        snap.addWidget(label("抓拍", "eyebrow"))
-        self.snap2p_toggle = toggle("检测到两人自动抓拍")
-        self.snap2p_toggle.clicked.connect(self.on_snapshot2p_toggled)
-        snap.addWidget(self.snap2p_toggle)
-        self.snapscreen_toggle = toggle("抓拍时同时截屏")
-        self.snapscreen_toggle.clicked.connect(self.on_snapshot_screen_toggled)
-        snap.addWidget(self.snapscreen_toggle)
-        self.guardsnap_toggle = toggle("无人值守（卫兵）触发：先抓拍再录像")
+        # --- snapshots ---
+        rows = self._section(box, "抓拍", "照片不带检测框，均带时间戳；截屏在黑屏出现之前完成，撤防或暂离时照常抓拍。")
+        self.snap2p_combo = self._combo(
+            [("关闭", "off"), ("仅摄像头照片", "photo"), ("照片＋截屏", "photo_screen")],
+            self.on_snap2p_mode_changed)
+        self._row(rows, "检测到两人时自动抓拍", "每次两人事件抓拍一次", self.snap2p_combo)
+        self.guardsnap_toggle = Switch()
         self.guardsnap_toggle.clicked.connect(self.on_guard_snapshot_toggled)
-        snap.addWidget(self.guardsnap_toggle)
-        snap.addWidget(label(
-            "每次两人事件抓拍一次：摄像头照片（不带检测框）＋可选屏幕截图，均带时间戳。"
-            "截屏在黑屏出现之前完成；撤防或暂离时照常抓拍。"
-            "卫兵触发时先拍摄像头照片并截屏（始终截屏），之后才开始录像。", "small", True))
-        self.snap_status = label("本次尚未抓拍", "muted", True)
-        snap.addWidget(self.snap_status)
-        snap.addStretch()
-        row.addWidget(snap_card, 1)
-        box.addLayout(row)
+        self._row(rows, "卫兵触发时先抓拍再录像", "先拍摄像头照片并截屏，之后才开始录像", self.guardsnap_toggle)
+        self.snap_status = label("本次尚未抓拍", "small", True)
+        self._row(rows, "本次抓拍", hint_label=self.snap_status)
 
-        paths_card = card()
-        paths = QVBoxLayout(paths_card)
-        paths.setContentsMargins(20, 16, 20, 16)
-        paths.setSpacing(8)
-        head = QHBoxLayout()
-        head.addWidget(label("保存位置", "eyebrow"))
-        head.addStretch()
+        # --- save locations ---
         self.reveal_button = QPushButton("显示路径")
-        self.reveal_button.setObjectName("quiet")
+        self.reveal_button.setObjectName("link")
         self.reveal_button.clicked.connect(self.toggle_reveal_paths)
-        head.addWidget(self.reveal_button)
-        paths.addLayout(head)
+        rows = self._section(box, "保存位置",
+                             "两个文件夹必须不同；更改后新的录像与抓拍写入新位置，正在进行的录像仍写入原位置。",
+                             action=self.reveal_button)
         for title, attr, choose, opener in [
             ("录像（摄像头 / 屏幕 / 录音）", "rec_path_label", self.choose_recordings_dir, self.open_recordings_folder),
-            ("抓拍（摄像头照片 / 屏幕截图）", "snap_path_label", self.choose_snapshots_dir, self.open_snapshots_folder),
+            ("抓拍（照片 / 截屏）", "snap_path_label", self.choose_snapshots_dir, self.open_snapshots_folder),
         ]:
-            paths.addWidget(label(title, "muted"))
-            line = QHBoxLayout()
             path_label = label("", "path", True)
             path_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             setattr(self, attr, path_label)
-            line.addWidget(path_label, 1)
-            change = QPushButton("更改…")
-            change.clicked.connect(choose)
-            line.addWidget(change)
-            open_button = QPushButton("打开")
-            open_button.clicked.connect(opener)
-            line.addWidget(open_button)
-            paths.addLayout(line)
-            paths.addSpacing(4)
+            manage = QToolButton()
+            manage.setText("管理…")
+            manage.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(manage)
+            menu.addAction("打开文件夹", opener)
+            menu.addAction("更改位置…", choose)
+            manage.setMenu(menu)
+            row = self._row(rows, title, control=manage, hint_label=path_label)
+            setattr(self, attr.replace("_path_label", "_manage_button"), manage)
         self.paths_status = label("", "error", True)
-        paths.addWidget(self.paths_status)
-        paths.addWidget(label(
-            "正常状态下路径隐藏。两个文件夹必须不同；更改后新的录像与抓拍写入新位置，正在进行的录像仍写入原位置。", "small", True))
-        box.addWidget(paths_card)
+        rows.addWidget(self.paths_status)
 
-        sec_card = card()
-        sec = QVBoxLayout(sec_card)
-        sec.setContentsMargins(20, 16, 20, 16)
-        sec.setSpacing(8)
-        sec.addWidget(label("安全（二级密码）", "eyebrow"))
-        self.pw_status = label("", "muted", True)
-        sec.addWidget(self.pw_status)
-        line = QHBoxLayout()
+        # --- security ---
+        rows = self._section(box, "安全", "应用内保护，无法阻止直接访问磁盘文件的人；忘记密码需删除设置文件重置。")
+        self.pw_status = label("", "small", True)
         self.pw_button = QPushButton("设置二级密码")
         self.pw_button.clicked.connect(self.set_or_change_password)
-        line.addWidget(self.pw_button)
-        self.clear_button = QPushButton("一键清理录像与截图")
+        self._row(rows, "二级密码", control=self.pw_button, hint_label=self.pw_status)
+        self.clear_button = QPushButton("一键清理")
+        self.clear_button.setObjectName("danger")
         self.clear_button.clicked.connect(self.clear_media_action)
-        line.addWidget(self.clear_button)
-        line.addStretch()
-        sec.addLayout(line)
-        sec.addWidget(label(
-            "设置后，更改/查看保存路径、打开文件夹、重新录入本人、关闭卫兵模式均需二级密码；"
-            "「一键清理」额外需要人脸验证（须先开始监测、已录入本人）。清理会永久删除全部录像与截图，不可恢复。"
-            "此为应用内保护，无法阻止直接访问磁盘文件的人。", "small", True))
-        box.addWidget(sec_card)
+        self._row(rows, "清理全部录像与截图",
+                  "需二级密码＋本人人脸验证（须先开始监测）；永久删除，不可恢复", self.clear_button)
+
+        rows = self._section(box, "外观")
+        self.theme_combo = self._combo(
+            [(palette["label"], name) for name, palette in THEMES.items()], self.on_theme_changed)
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(current_theme())))
+        self._row(rows, "配色", "即时生效；黑屏提示始终为纯黑", self.theme_combo)
         box.addStretch()
         return page
 
@@ -779,9 +1005,9 @@ class MainWindow(QMainWindow):
             ("01  开始监测", "选择摄像头并点击「开始监测」。确认摄像头面向使用者及身后的环境；首次使用请允许 Windows 桌面应用访问摄像头。"),
             ("02  两人触发全屏黑屏", "检测到两张或更多人脸并持续设定时长后，所有屏幕立即变为纯黑并显示「注意隐私」，不显示人数或任何画面内容。"),
             ("03  退出黑屏与布防", "已录入本人面孔时，其他人离开、画面中只剩被识别为本人的一人并持续约 1.5 秒后，黑屏自动关闭并保持布防（可在「录像与设置」关闭此功能）；只剩陌生人或无人时黑屏保持。也可手动：按 Esc 为撤防，之后需手动点击「重新布防」才会再次生效；按其他任意键为暂离，经设定时间（默认 60 秒，可调）后自动重新布防。"),
-            ("04  无感录像", "开启「检测到两人自动录像」后，多人出现时自动录制摄像头；可选同时录屏。录像不在桌面显示任何提示，文件带时间戳并仅保存在本机。也可用「手动录像」随时开始。"),
-            ("05  卫兵模式", "先「录入本人面孔」建立本人模板，再开启卫兵模式。当画面中只有一个非本人独自在屏幕前时（无人值守），先拍一张摄像头照片并截屏，再开始录制摄像头与屏幕，用于离开时取证。"),
-            ("06  录音与抓拍", "在「录像与设置」页可开启录像时同时录音（audio.wav，与视频同一文件夹）；录像结束后可自动把摄像头、屏幕和录音合成一个「合成.mp4」（画中画）。检测到两人时自动抓拍摄像头照片，并可同时截屏；截屏在黑屏出现前完成。也可点「立即抓拍」手动抓拍。"),
+            ("04  无感录像", "在「录像与设置」把「检测到两人时自动录像」设为「仅摄像头」或「摄像头＋屏幕」，多人出现时自动录像。录像不在桌面显示任何提示，文件带时间戳并仅保存在本机。也可用「手动录像」随时开始。"),
+            ("05  卫兵模式", "开始监测后点「卫兵模式」旁的「录入面孔」建立本人模板，再打开卫兵模式开关。当画面中只有一个非本人独自在屏幕前时（无人值守），先拍一张摄像头照片并截屏，再开始录制摄像头与屏幕，用于离开时取证。"),
+            ("06  录音与抓拍", "在「录像与设置」页可开启录像时同时录音（audio.wav，与视频同一文件夹）；录像结束后可自动把摄像头、屏幕和录音合成一个「合成.mp4」（画中画）。两人时自动抓拍可选「仅摄像头照片」或「照片＋截屏」，截屏在黑屏出现前完成。也可点「立即抓拍」手动抓拍（总是包含截屏）。"),
             ("07  录像何时停止", "两人录像在人数少于两人持续设定秒数后停止，卫兵录像在独自陌生人消失持续设定秒数后停止，手动录像需再次点击（或设定自动停止时间）。可设「单段最长录像」在超时后自动分段，避免单个文件过大。以上均在「录像与设置」页调节。"),
             ("08  保存位置", "录像与抓拍分开存放，均可在「录像与设置」页更改，两个文件夹必须不同。默认位于用户目录下 PrivacyGuard\\recordings 与 PrivacyGuard\\snapshots。"),
             ("09  二级密码与一键清理", "在「录像与设置」页可设置二级密码。设置后：更改/查看保存路径、打开文件夹、重新录入本人、关闭卫兵模式都需要密码；路径正常状态下隐藏，点「显示路径」并验证后才显示。「一键清理」会永久删除全部录像与截图，需要密码＋人脸验证（须先开始监测、已录入本人）。此为应用内保护，不能阻止直接访问磁盘文件的人。"),
@@ -796,10 +1022,34 @@ class MainWindow(QMainWindow):
             layout.addWidget(label(text, "muted", True))
             box.addWidget(section)
         box.addStretch()
-        source = QLabel('<a style="color:#80dfc7" href="https://github.com/opencv/opencv_zoo">识别项目：OpenCV Zoo / YuNet + SFace（MIT 许可证） ↗</a>')
-        source.setOpenExternalLinks(True)
-        box.addWidget(source)
+        self.source_link = QLabel()
+        self.source_link.setOpenExternalLinks(True)
+        self._refresh_source_link()
+        box.addWidget(self.source_link)
         return page
+
+    def _refresh_source_link(self):
+        self.source_link.setText(
+            f'<a style="color:{theme()["accent_fg"]}" href="https://github.com/opencv/opencv_zoo">'
+            "识别项目：OpenCV Zoo / YuNet + SFace（MIT 许可证） ↗</a>")
+
+    def on_theme_changed(self, *_):
+        """Switch the colour theme live and remember it."""
+        set_theme(self.theme_combo.currentData())
+        self.apply_theme()
+        self.save_current_settings()
+
+    def apply_theme(self):
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(style_sheet())
+        icon = make_icon()
+        self.setWindowIcon(icon)
+        if self.tray is not None:
+            self.tray.setIcon(icon)
+        self.camera_view.apply_theme()
+        self._refresh_source_link()
+        self.update()
 
     def build_tray(self):
         self.tray = None
@@ -827,7 +1077,7 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def set_controls(self, monitoring):
-        for control in (self.camera_combo, self.duration_combo, self.confidence):
+        for control in (self.camera_combo, self.duration_combo, self.confidence.holder):
             control.setEnabled(not monitoring)
 
     # ---- settings persistence --------------------------------------------
@@ -850,6 +1100,7 @@ class MainWindow(QMainWindow):
             "auto_close_owner": bool(self.auto_close_owner),
             "guard_snapshot": bool(self.guard_snapshot),
             "auto_merge": bool(self.auto_merge),
+            "theme": current_theme(),
         })
         storage.save_settings(self.settings)
 
@@ -1175,7 +1426,7 @@ class MainWindow(QMainWindow):
         """Photograph the camera (via the worker) and optionally the screen.
 
         ``screen`` forces the screenshot on/off; ``None`` follows the
-        「抓拍时同时截屏」 toggle. Returns whether anything was captured. The
+        two-person snapshot mode (照片＋截屏 or 仅照片). Returns whether anything was captured. The
         screen is grabbed right here, synchronously, so a blackout or a
         recording started afterwards comes strictly later; only the JPEG
         encoding and disk write run on a background thread.
@@ -1200,19 +1451,20 @@ class MainWindow(QMainWindow):
         return took
 
     def manual_snapshot(self):
-        if not self.take_snapshot("手动"):
-            self.snap_status.setText("未抓拍：请先「开始监测」，或开启「抓拍时同时截屏」。")
+        # An explicit snapshot always includes the screen.
+        if not self.take_snapshot("手动", screen=True):
+            self.snap_status.setText("未抓拍：截屏失败，请重试。")
 
     def on_snapshot_saved(self, path, ok):
         if not ok:
             self.snap_status.setText("摄像头照片保存失败，请检查抓拍文件夹是否可写。")
 
-    def on_snapshot2p_toggled(self):
-        self.snapshot_2p = self.snap2p_toggle.isChecked()
-        self.save_current_settings()
-
-    def on_snapshot_screen_toggled(self):
-        self.snapshot_screen = self.snapscreen_toggle.isChecked()
+    def on_snap2p_mode_changed(self, *_):
+        """关闭 / 仅照片 / 照片＋截屏 for two-person snapshots."""
+        mode = self.snap2p_combo.currentData()
+        self.snapshot_2p = mode != "off"
+        if mode != "off":
+            self.snapshot_screen = mode == "photo_screen"
         self.save_current_settings()
 
     def on_guard_snapshot_toggled(self):
@@ -1294,7 +1546,8 @@ class MainWindow(QMainWindow):
         if self.merge_note:
             parts.append(self.merge_note)
         self.merge_status.setText(" · ".join(parts) if parts else
-                                  ("录像结束后自动合成" if self.auto_merge else "自动合成已关闭"))
+                                  ("选一个录像文件夹，或整个保存位置一次补完" if self.auto_merge
+                                   else "自动合成已关闭，可在这里手动合成"))
 
     def on_autoclose_toggled(self):
         self.auto_close_owner = self.autoclose_toggle.isChecked()
@@ -1497,15 +1750,14 @@ class MainWindow(QMainWindow):
             message += f"（{failed} 项删除失败，可能正被占用）"
         self._info(message)
 
-    def on_auto2p_toggled(self):
-        self.auto_record_2p = self.auto2p_toggle.isChecked()
-        if not self.auto_record_2p:
+    def on_rec2p_mode_changed(self, *_):
+        """关闭 / 仅摄像头 / 摄像头＋屏幕 for two-person recording."""
+        mode = self.rec2p_combo.currentData()
+        self.auto_record_2p = mode != "off"
+        if mode != "off":
+            self.record_screen_on_2p = mode == "camera_screen"
+        else:
             self.record_2p_trigger.reset()
-        self.update_recording()
-        self.save_current_settings()
-
-    def on_screen2p_toggled(self):
-        self.record_screen_on_2p = self.screen2p_toggle.isChecked()
         self.update_recording()
         self.save_current_settings()
 
@@ -1609,6 +1861,7 @@ class MainWindow(QMainWindow):
             remaining = int(round(self.arm.remaining(time.monotonic())))
             self.arm_label.setText(f"暂离 · 约 {remaining} 秒后自动布防")
             self.rearm_button.setEnabled(True)
+        self.rearm_button.setVisible(self.rearm_button.isEnabled())
 
     def refresh_record_status(self):
         if not hasattr(self, "rec_label"):
@@ -1648,16 +1901,19 @@ class MainWindow(QMainWindow):
         if hasattr(self, "guard_toggle"):
             self.guard_toggle.setChecked(self.guard_enabled)
             self.guard_toggle.setEnabled(has_owner or self.guard_enabled)
+            self.enroll_button.setText("重新录入" if has_owner else "录入面孔")
             if not has_owner and not self.enroll_status.text():
                 self.enroll_status.setText("尚未录入本人面孔。")
             elif has_owner and self.enroll_status.text() in ("", "尚未录入本人面孔。"):
                 self.enroll_status.setText(f"已录入本人面孔（{len(self.owner_features)} 张特征）。")
-        if hasattr(self, "auto2p_toggle"):
-            self.auto2p_toggle.setChecked(self.auto_record_2p)
-            self.screen2p_toggle.setChecked(self.record_screen_on_2p)
+        if hasattr(self, "rec2p_combo"):
+            rec_mode = ("off" if not self.auto_record_2p else
+                        "camera_screen" if self.record_screen_on_2p else "camera")
+            self.rec2p_combo.setCurrentIndex(self.rec2p_combo.findData(rec_mode))
+            snap_mode = ("off" if not self.snapshot_2p else
+                         "photo_screen" if self.snapshot_screen else "photo")
+            self.snap2p_combo.setCurrentIndex(self.snap2p_combo.findData(snap_mode))
             self.audio_toggle.setChecked(self.record_audio)
-            self.snap2p_toggle.setChecked(self.snapshot_2p)
-            self.snapscreen_toggle.setChecked(self.snapshot_screen)
             self.guardsnap_toggle.setChecked(self.guard_snapshot)
             self.merge_toggle.setChecked(self.auto_merge)
             self.refresh_merge_status()
@@ -1711,7 +1967,8 @@ def main(argv=None):
     app.setApplicationName("PrivacyGuard")
     app.setApplicationDisplayName("隐私卫士")
     app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
+    set_theme(storage.load_settings().get("theme", DEFAULT_THEME))
+    app.setStyleSheet(style_sheet())
     app.setFont(QFont("Microsoft YaHei UI", 10))
     window = MainWindow()
     window.show()

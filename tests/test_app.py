@@ -210,6 +210,16 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.image = QImage(64, 48, QImage.Format.Format_RGB888)
         self.image.fill(Qt.GlobalColor.black)
 
+    def set_rec2p(self, mode):
+        combo = self.window.rec2p_combo
+        combo.setCurrentIndex(combo.findData(mode))
+        self.window.on_rec2p_mode_changed()
+
+    def set_snap2p(self, mode):
+        combo = self.window.snap2p_combo
+        combo.setCurrentIndex(combo.findData(mode))
+        self.window.on_snap2p_mode_changed()
+
     def make_window(self):
         window = app_module.MainWindow()
         # Synthetic screen: record whether a blackout already existed at grab time.
@@ -359,8 +369,7 @@ class MainWindowIntegrationTests(unittest.TestCase):
 
     def test_screen_recording_for_two_people_when_enabled(self):
         self.start()
-        self.window.screen2p_toggle.setChecked(True)
-        self.window.on_screen2p_toggled()
+        self.set_rec2p("camera_screen")
         self.frame(2, 0.0)
         self.frame(2, 0.7)
         self.assertTrue(self.window.rec.active)
@@ -369,8 +378,7 @@ class MainWindowIntegrationTests(unittest.TestCase):
 
     def test_disabling_auto_record_prevents_recording(self):
         worker = self.start()
-        self.window.auto2p_toggle.setChecked(False)
-        self.window.on_auto2p_toggled()
+        self.set_rec2p("off")
         self.frame(2, 0.0)
         self.frame(2, 0.7)
         self.assertFalse(self.window.rec.active)
@@ -588,13 +596,11 @@ class MainWindowIntegrationTests(unittest.TestCase):
 
     def test_snapshot_toggles(self):
         worker = self.start()
-        self.window.snapscreen_toggle.setChecked(False)
-        self.window.on_snapshot_screen_toggled()
+        self.set_snap2p("photo")
         self.trigger()
         self.assertEqual(len(worker.snapshots), 1)  # camera only
         self.assertEqual(self.grabs, [])
-        self.window.snap2p_toggle.setChecked(False)
-        self.window.on_snapshot2p_toggled()
+        self.set_snap2p("off")
         self.window.dismiss_alert()
         self.clear_and_retrigger(5.0)
         self.assertEqual(len(worker.snapshots), 1)  # auto snapshot off
@@ -610,11 +616,11 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.window.wait_io()
         self.assertEqual(len(list(self.snapshot_dir().glob("*手动_screen.jpg"))), 1)
         self.assertEqual(self.window.snapshot_count, 1)
-        self.window.snapscreen_toggle.setChecked(False)
-        self.window.on_snapshot_screen_toggled()
+        self.set_snap2p("photo")  # two-person mode does not limit a manual snapshot
         self.window.manual_snapshot()
-        self.assertIn("未抓拍", self.window.snap_status.text())
-        self.assertEqual(self.window.snapshot_count, 1)
+        self.window.wait_io()
+        self.assertEqual(len(list(self.snapshot_dir().glob("*手动*_screen.jpg"))), 2)
+        self.assertEqual(self.window.snapshot_count, 2)
 
     def test_manual_snapshot_while_monitoring_requests_camera(self):
         worker = self.start()
@@ -917,8 +923,7 @@ class MainWindowIntegrationTests(unittest.TestCase):
 
     def test_settings_persist_across_windows(self):
         self.window.rearm_spin.setValue(120)
-        self.window.auto2p_toggle.setChecked(False)
-        self.window.on_auto2p_toggled()
+        self.set_rec2p("off")
         self.window.save_current_settings()
         stored = storage_module.load_settings()
         self.assertEqual(stored["rearm_seconds"], 120.0)
@@ -1030,6 +1035,121 @@ class MainWindowIntegrationTests(unittest.TestCase):
             self.window.merge_queue.finish(MergeResult(a, True, "ok"), False)
         info.assert_not_called()
         self.assertIn("本次已合成 1 段", self.window.merge_status.text())
+
+    # ---- merged controls & layout (2.6 UI) ----------------------------------
+    def test_two_person_recording_mode_combo(self):
+        self.set_rec2p("camera_screen")
+        self.assertTrue(self.window.auto_record_2p)
+        self.assertTrue(self.window.record_screen_on_2p)
+        self.set_rec2p("camera")
+        self.assertFalse(self.window.record_screen_on_2p)
+        self.set_rec2p("off")
+        self.assertFalse(self.window.auto_record_2p)
+        stored = storage_module.load_settings()
+        self.assertFalse(stored["auto_record_2p"])
+        # A new window shows the stored mode.
+        window = self.make_window()
+        try:
+            self.assertEqual(window.rec2p_combo.currentData(), "off")
+        finally:
+            window.close()
+            window.deleteLater()
+
+    def test_two_person_snapshot_mode_combo_round_trips(self):
+        for mode, expected in (("photo_screen", (True, True)), ("photo", (True, False)),
+                               ("off", (False, False))):
+            self.set_snap2p(mode)
+            self.assertEqual(self.window.snapshot_2p, expected[0])
+            if mode != "off":
+                self.assertEqual(self.window.snapshot_screen, expected[1])
+        self.window.refresh_security_ui()
+        self.assertEqual(self.window.snap2p_combo.currentData(), "off")
+
+    def test_programmatic_refresh_does_not_save_settings(self):
+        with patch.object(self.window, "save_current_settings") as save:
+            self.window.refresh_security_ui()
+        save.assert_not_called()
+
+    def test_rearm_button_only_visible_when_needed(self):
+        self.window.refresh_arm_status()
+        self.assertFalse(self.window.rearm_button.isVisibleTo(self.window))
+        self.window.arm.disarm()
+        self.window.refresh_arm_status()
+        self.assertTrue(self.window.rearm_button.isVisibleTo(self.window))
+        self.window.manual_arm()
+        self.assertFalse(self.window.rearm_button.isVisibleTo(self.window))
+
+    def test_manual_record_button_text_follows_state(self):
+        self.start()
+        self.window.manual_rec_toggle.setChecked(True)
+        self.window.on_manual_rec_toggled()
+        self.assertIn("停止", self.window.manual_rec_toggle.text())
+        self.window.manual_rec_toggle.setChecked(False)
+        self.window.on_manual_rec_toggled()
+        self.assertIn("手动录像", self.window.manual_rec_toggle.text())
+
+    def test_enroll_link_text_reflects_owner(self):
+        self.assertEqual(self.window.enroll_button.text(), "录入面孔")
+        self.window.owner_features = [np.ones((1, 128), np.float32)]
+        self.window.refresh_security_ui()
+        self.assertEqual(self.window.enroll_button.text(), "重新录入")
+
+    def test_path_menus_open_and_change(self):
+        menu = self.window.rec_manage_button.menu()
+        texts = [action.text() for action in menu.actions()]
+        self.assertEqual(texts, ["打开文件夹", "更改位置…"])
+        with patch.object(self.window, "_info") as info:
+            menu.actions()[0].trigger()  # needs a password: refused with guidance
+        info.assert_called_once()
+
+    def test_steppers_change_values_and_lock_while_monitoring(self):
+        before = self.window.rearm_spin.value()
+        plus = [b for b in self.window.rearm_spin.holder.findChildren(app_module.QPushButton)
+                if b.text() == "+"][0]
+        plus.click()
+        self.assertEqual(self.window.rearm_spin.value(), before + 10)
+        self.start()
+        self.assertFalse(self.window.confidence.holder.isEnabled())
+
+    def test_switch_is_checkable_and_clickable(self):
+        switch = self.window.merge_toggle
+        self.assertIsInstance(switch, app_module.Switch)
+        was = switch.isChecked()
+        QTest.mouseClick(switch, Qt.MouseButton.LeftButton)
+        self.assertNotEqual(switch.isChecked(), was)
+        self.assertEqual(self.window.auto_merge, switch.isChecked())
+
+    # ---- colour themes --------------------------------------------------------
+    def test_theme_defaults_to_light_and_switches_live(self):
+        self.addCleanup(app_module.set_theme, app_module.DEFAULT_THEME)
+        self.addCleanup(self.qt_app.setStyleSheet, "")
+        self.assertEqual(app_module.current_theme(), "light")
+        self.assertEqual(self.window.theme_combo.currentData(), "light")
+        combo = self.window.theme_combo
+        combo.setCurrentIndex(combo.findData("graphite"))
+        self.window.on_theme_changed()
+        self.assertEqual(app_module.current_theme(), "graphite")
+        sheet = self.qt_app.styleSheet()
+        self.assertIn(app_module.THEMES["graphite"]["bg"], sheet)
+        self.assertNotIn("$", sheet)
+        self.assertIn(app_module.THEMES["graphite"]["camera"], self.window.camera_view.styleSheet())
+        self.assertIn(app_module.THEMES["graphite"]["accent_fg"], self.window.source_link.text())
+        self.assertEqual(storage_module.load_settings()["theme"], "graphite")
+        window = self.make_window()  # a new window starts in the saved theme
+        try:
+            self.assertEqual(window.theme_combo.currentData(), "graphite")
+        finally:
+            window.close()
+            window.deleteLater()
+
+    def test_every_theme_fills_every_colour(self):
+        self.addCleanup(app_module.set_theme, app_module.DEFAULT_THEME)
+        keys = set(app_module.THEMES[app_module.DEFAULT_THEME])
+        for name, palette in app_module.THEMES.items():
+            self.assertEqual(set(palette), keys, name)
+            app_module.set_theme(name)
+            self.assertNotIn("$", app_module.style_sheet(), name)
+        self.assertEqual(app_module.set_theme("no-such-theme"), app_module.DEFAULT_THEME)
 
 
 if __name__ == "__main__":
