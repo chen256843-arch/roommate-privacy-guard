@@ -1,0 +1,6 @@
+-r requirements.txt
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+pyobjc-framework-AVFoundation==13.1
+pyobjc-framework-ScreenCaptureKit==13.1
+sounddevice==0.5.6

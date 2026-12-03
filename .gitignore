@@ -29,3 +29,6 @@ settings.json
 # OS
 .DS_Store
 Thumbs.db
+
+# Local code-signing keychain (private key; never commit)
+signing/
