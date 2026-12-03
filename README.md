@@ -2,6 +2,8 @@
 
 Windows 本地摄像头防窥与无感取证工具。全部在本机离线运行，不上传任何画面。
 
+> **Mac 版**在 [`mac` 分支](https://github.com/chen256843-arch/roommate-privacy-guard/tree/mac)，使用和打包说明见 [README-mac.md](https://github.com/chen256843-arch/roommate-privacy-guard/blob/mac/README-mac.md)。Mac 版另有：遮挡时收起 iPhone 镜像、伪装画面、一键遮挡快捷键 ⌃⌘B、小窗模式、侧脸不误判为陌生人等。
+
 主要功能：
 
 - **全屏黑屏提示**：检测到**两张或更多可见人脸**并持续设定时长后，所有屏幕立即变为纯黑，只显示四个大字「注意隐私」，不显示人数或任何画面内容。
