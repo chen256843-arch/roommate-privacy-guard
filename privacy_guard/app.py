@@ -11,21 +11,24 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, QSize, QEventLoop, QObject, Signal
+from PySide6.QtCore import Qt, QTimer, QSize, QEventLoop, QObject, Signal, QRectF, QRect, QPoint
 from PySide6.QtGui import (
+    QGuiApplication,
     QColor, QPainter, QPen, QPixmap, QIcon, QFont, QFontDatabase, QCloseEvent,
+    QTextOption,
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
     QHBoxLayout, QVBoxLayout, QComboBox, QDoubleSpinBox, QAbstractButton,
     QAbstractSpinBox, QToolButton,
     QSystemTrayIcon, QMenu, QStackedWidget, QSizePolicy, QScrollArea, QFileDialog,
-    QInputDialog, QLineEdit, QMessageBox,
+    QInputDialog, QLineEdit, QMessageBox, QButtonGroup, QColorDialog, QSizeGrip,
 )
 
-from .detection import CameraWorker, OWNER_MATCH_THRESHOLD
+from .detection import CameraWorker, OWNER_MATCH_THRESHOLD, NEAR_FACE_PRESETS
 from .policy import AlertPolicy, HoldTrigger, ArmState
-from .recording import AudioRecorder, ScreenRecorder, grab_screen_gdi, save_image
+from .recording import AudioRecorder, ScreenRecorder, grab_screen, save_image
+from . import macos
 from .merge import MergeQueue, find_sessions
 from . import storage
 
@@ -34,7 +37,15 @@ MODEL = ROOT / "assets" / "face_detection_yunet_2023mar.onnx"
 MODEL_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
 SFACE_MODEL = ROOT / "assets" / "face_recognition_sface_2021dec.onnx"
 
-ENROLL_TARGET = 12  # owner embeddings to collect before guard mode is usable
+# Owner enrollment collects front and both side views, so a turned head is
+# still recognized. Yaw comes from detection.face_yaw (negative = nose towards
+# the left of the mirrored preview, i.e. the owner's own left).
+ENROLL_PLAN = (("front", "正脸", 6), ("left", "向左", 3), ("right", "向右", 3))
+ENROLL_TARGET = sum(count for _, _, count in ENROLL_PLAN)
+ENROLL_FRONT_YAW = 0.25   # |yaw| up to this is a front view
+ENROLL_MAX_YAW = 1.6      # beyond this the eyes overlap and the crop is unusable
+ENROLL_MIN_FRONT = 3      # fewest front samples for a usable template
+ENROLL_SECONDS = 25
 
 # ---- colour themes ------------------------------------------------------------
 # Every colour in the UI comes from one of these palettes; ``$name`` tokens in
@@ -42,6 +53,7 @@ ENROLL_TARGET = 12  # owner embeddings to collect before guard mode is usable
 # black in every theme.
 THEMES = {
     "light": {
+        "ok": "#15803d", "ok_bg": "#ecfdf3", "ok_border": "#b7e4c7",
         "label": "浅色 · 清爽蓝",
         "bg": "#f4f6f9", "sidebar": "#ffffff", "sidebar_border": "#e6e9ef",
         "card": "#ffffff", "card_border": "#e3e7ee", "row_line": "#eef0f4",
@@ -60,6 +72,7 @@ THEMES = {
         "nav": "#566176", "nav_hover": "#f1f4f8", "arrow": "#7b8494",
     },
     "graphite": {
+        "ok": "#4ade80", "ok_bg": "#17261d", "ok_border": "#2c5a3c",
         "label": "深色 · 石墨",
         "bg": "#141416", "sidebar": "#19191c", "sidebar_border": "#26262a",
         "card": "#1d1d21", "card_border": "#2b2b31", "row_line": "#27272c",
@@ -78,7 +91,8 @@ THEMES = {
         "nav": "#a1a1aa", "nav_hover": "#212125", "arrow": "#9a9aa4",
     },
     "fluent": {
-        "label": "深色 · Windows",
+        "ok": "#6ccb5f", "ok_bg": "#233023", "ok_border": "#3d5a3a",
+        "label": "深色 · 午夜蓝",
         "bg": "#202020", "sidebar": "#1b1b1b", "sidebar_border": "#2c2c2c",
         "card": "#2b2b2b", "card_border": "#363636", "row_line": "#333333",
         "text": "#f0f0f0", "strong": "#ffffff", "muted": "#c2c2c2", "small": "#999999",
@@ -100,8 +114,81 @@ DEFAULT_THEME = "light"
 _theme_name = DEFAULT_THEME
 
 
+UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
+
+
+def _native_mac() -> bool:
+    """True only on a real macOS desktop (not the offscreen test platform)."""
+    return sys.platform == "darwin" and QGuiApplication.platformName() == "cocoa"
+
+
+# Optional user-picked accent colour ("" = the theme's own). It recolours
+# buttons, switches, links, selection and the status pill in any theme.
+ACCENT_PRESETS = (
+    ("蓝", "#2563eb"), ("靛", "#4f46e5"), ("紫", "#7c3aed"), ("粉", "#db2777"),
+    ("红", "#dc2626"), ("橙", "#ea580c"), ("琥珀", "#d97706"), ("绿", "#16a34a"),
+    ("青", "#0d9488"), ("天蓝", "#0284c7"), ("石墨", "#475569"),
+)
+_accent = ""
+
+
+def _mix(a: str, b: str, t: float) -> str:
+    """Blend colour a toward b by t (0 = a, 1 = b)."""
+    ca, cb = QColor(a), QColor(b)
+    return QColor(
+        round(ca.red() + (cb.red() - ca.red()) * t),
+        round(ca.green() + (cb.green() - ca.green()) * t),
+        round(ca.blue() + (cb.blue() - ca.blue()) * t)).name()
+
+
+def _luma(color: str) -> float:
+    c = QColor(color)
+    return (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255
+
+
+def accent_palette(base: dict, color: str) -> dict:
+    """The accent-dependent colours of ``base`` rebuilt around ``color``."""
+    c = QColor(color)
+    if not c.isValid():
+        return {}
+    color = c.name()
+    dark = _luma(base["bg"]) < 0.5
+    if dark:
+        fg = color if _luma(color) > 0.55 else _mix(color, "#ffffff", 0.35)
+        out = {
+            "accent": color, "accent_hover": _mix(color, "#ffffff", 0.15), "accent_fg": fg,
+            "accent_soft": _mix(base["card"], color, 0.20), "accent_soft_border": _mix(base["card"], color, 0.45),
+            "menu_sel": _mix(base["menu"], color, 0.22),
+        }
+    else:
+        fg = color if _luma(color) < 0.55 else _mix(color, "#000000", 0.35)
+        out = {
+            "accent": color, "accent_hover": _mix(color, "#000000", 0.12), "accent_fg": fg,
+            "accent_soft": _mix("#ffffff", color, 0.09), "accent_soft_border": _mix("#ffffff", color, 0.30),
+            "menu_sel": _mix("#ffffff", color, 0.07),
+        }
+    out["status"] = fg
+    out["on_accent"] = "#111111" if _luma(color) > 0.62 else "#ffffff"
+    return out
+
+
 def theme() -> dict:
-    return THEMES[_theme_name]
+    palette = THEMES[_theme_name]
+    if _accent:
+        palette = {**palette, **accent_palette(palette, _accent)}
+    return palette
+
+
+def current_accent() -> str:
+    return _accent
+
+
+def set_accent(color: str) -> str:
+    """Use a custom accent colour; "" (or an invalid colour) = theme default."""
+    global _accent
+    c = QColor(color) if color else QColor()
+    _accent = c.name() if c.isValid() else ""
+    return _accent
 
 
 def current_theme() -> str:
@@ -139,8 +226,28 @@ QLabel#heading { color: $strong; font-size: 24px; font-weight: 700; }
 QLabel#section { font-size: 15px; font-weight: 700; color: $strong; }
 QLabel#rowtitle { font-size: 13px; color: $text; }
 QLabel#number { color: $strong; font-size: 36px; font-weight: 700; }
-QLabel#status { color: $status; font-size: 20px; font-weight: 700; }
+QLabel#title { color: $strong; font-size: 20px; font-weight: 700; }
+QFrame#vdivider { background: $row_line; border: 0; }
+QFrame#pill { background: $accent_soft; border: 1px solid $accent_soft_border; border-radius: 13px; }
+QFrame#pill[tone="ok"] { background: $ok_bg; border-color: $ok_border; }
+QFrame#pill[tone="alert"], QFrame#pill[tone="error"] { background: $rec_bg; border-color: $rec_border; }
+QLabel#dot { color: $small; font-size: 10px; }
+QFrame#pill[tone="ok"] QLabel#dot { color: $ok; }
+QFrame#pill[tone="alert"] QLabel#dot, QFrame#pill[tone="error"] QLabel#dot { color: $rec; }
+QLabel#status { color: $text; font-size: 13px; font-weight: 600; }
+QFrame#hud { background: rgba(0, 0, 0, 150); border-radius: 11px; }
+QLabel#hudcap { color: rgba(255, 255, 255, 170); font-size: 12px; }
+QLabel#hudnum { color: #ffffff; font-size: 14px; font-weight: 700; }
+QLabel#recchip { background: rgba(180, 35, 24, 220); color: #ffffff; border-radius: 11px; padding: 4px 10px; font-size: 12px; font-weight: 600; }
+QPushButton#tool { background: transparent; border: 1px solid transparent; color: $muted; padding: 6px 10px; font-weight: 500; }
+QPushButton#tool:hover { background: $button_hover; border-color: $button_border; color: $text; }
+QPushButton#tool:checked { background: $rec_bg; border-color: $rec_border; color: $rec; }
 QLabel#rec { color: $rec; font-size: 13px; font-weight: 600; }
+QFrame#mini { background: $card; border: 1px solid $card_border; border-radius: 14px; }
+QLabel#minicap { color: $muted; font-size: 12px; }
+QLabel#minirec { color: $rec; font-size: 12px; font-weight: 600; }
+QPushButton#minibtn { background: transparent; border: 1px solid transparent; border-radius: 6px; color: $muted; padding: 3px 7px; font-size: 12px; font-weight: 500; }
+QPushButton#minibtn:hover { background: $button_hover; border-color: $button_border; color: $text; }
 QLabel#error { color: $danger; font-size: 12px; }
 QLabel#path { color: $path; background: $path_bg; border: 1px solid $card_border; border-radius: 8px; padding: 8px 10px; }
 QLabel#link { color: $accent_fg; }
@@ -206,6 +313,8 @@ def style_sheet() -> str:
     """STYLE with the current theme's colours filled in."""
     palette = theme()
     sheet = STYLE
+    if sys.platform == "darwin":
+        sheet = sheet.replace("'Microsoft YaHei UI', 'Segoe UI'", "'PingFang SC', '.AppleSystemUIFont'")
     # Longest names first so "$accent_hover" is not eaten by "$accent".
     for key in sorted(palette, key=len, reverse=True):
         sheet = sheet.replace("$" + key, palette[key])
@@ -263,6 +372,76 @@ class Switch(QAbstractButton):
         painter.end()
 
 
+class Swatch(QAbstractButton):
+    """A round colour choice; a ring marks the selected one. ``color`` ""
+    draws the theme's own accent, None draws a "+" for a custom colour."""
+
+    def __init__(self, color, tip, parent=None):
+        super().__init__(parent)
+        self.color = color
+        self.setCheckable(True)
+        self.setToolTip(tip)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(28, 28)
+
+    def sizeHint(self):
+        return QSize(28, 28)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        palette = theme()
+        if self.color is None:  # "custom": a dashed circle with a plus
+            p.setPen(QPen(QColor(palette["small"]), 1.4, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(5, 5, 18, 18))
+            p.setPen(QPen(QColor(palette["muted"]), 1.6))
+            p.drawLine(14, 9, 14, 19)
+            p.drawLine(9, 14, 19, 14)
+        else:
+            fill = self.color or THEMES[current_theme()]["accent"]
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(fill))
+            p.drawEllipse(QRectF(5, 5, 18, 18))
+        if self.isChecked():
+            p.setPen(QPen(QColor(palette["strong"]), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(1.5, 1.5, 25, 25))
+        p.end()
+
+
+class StatusLabel(QLabel):
+    """Status text inside a pill; the pill's colour follows the state."""
+
+    TONES = {"监测中": "ok", "多人提醒": "alert", "卫兵取证中": "alert", "监测未启动": "error",
+             "正在重连": "alert"}
+
+    def __init__(self, text, pill, dot):
+        super().__init__()
+        self.setObjectName("status")
+        self.pill, self.dot = pill, dot
+        self.setText(text)
+
+    def setText(self, text):
+        super().setText(text)
+        listener = getattr(self, "listener", None)
+        if listener is not None:
+            listener(text)
+        tone = self.TONES.get(text, "idle")
+        if self.pill.property("tone") != tone:
+            self.pill.setProperty("tone", tone)
+            for widget in (self.pill, self.dot, self):
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+
+
+def vdivider() -> QFrame:
+    line = QFrame()
+    line.setObjectName("vdivider")
+    line.setFixedWidth(1)
+    return line
+
+
 def divider() -> QFrame:
     line = QFrame()
     line.setObjectName("divider")
@@ -305,9 +484,11 @@ class CameraView(QLabel):
 
     def apply_theme(self):
         palette = theme()
+        # Selector-scoped, so the floating chips on top keep their own style.
+        self.setObjectName("camera")
         self.setStyleSheet(
-            f"background: {palette['camera']}; border: 1px solid {palette['camera_border']}; "
-            f"border-radius: 12px; color: {palette['camera_text']};")
+            f"QLabel#camera {{ background: {palette['camera']}; border: 1px solid {palette['camera_border']}; "
+            f"border-radius: 14px; color: {palette['camera_text']}; }}")
 
     def set_idle(self, message="摄像头尚未开启\n\n点击「开始监测」启用本地检测"):
         self.source = None
@@ -327,6 +508,69 @@ class CameraView(QLabel):
         self.refresh()
 
 
+def draw_study_page(width: int, height: int) -> QPixmap:
+    """A plain "reading lecture notes" screen used as the built-in disguise."""
+    width, height = max(320, int(width)), max(240, int(height))
+    pix = QPixmap(width, height)
+    pix.fill(QColor("#e8e8eb"))
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    bar = max(38, height // 22)
+    p.fillRect(0, 0, width, bar, QColor("#f6f6f7"))
+    p.setPen(QColor("#d4d4d8"))
+    p.drawLine(0, bar, width, bar)
+    small = QFont(UI_FONT)
+    small.setPixelSize(max(12, bar // 3))
+    p.setFont(small)
+    p.setPen(QColor("#3c3c43"))
+    p.drawText(QRectF(0, 0, width, bar), Qt.AlignmentFlag.AlignCenter, "高等数学讲义（第四章）.pdf")
+    p.setPen(QColor("#8e8e93"))
+    p.drawText(QRectF(0, 0, width - 20, bar), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+               "第 37 / 112 页   100%")
+    page_w = int(min(width * 0.62, height * 0.95))
+    left = (width - page_w) // 2
+    top = bar + max(16, height // 40)
+    p.fillRect(left + 3, top + 3, page_w, height - top, QColor(0, 0, 0, 25))
+    p.fillRect(left, top, page_w, height - top, QColor("#ffffff"))
+    margin = page_w // 11
+    x, y, w = left + margin, top + margin, page_w - 2 * margin
+    unit = max(13, page_w // 46)
+
+    def block(text, size, color="#1c1c1e", bold=False, gap=0.9):
+        nonlocal y
+        font = QFont(UI_FONT)
+        font.setPixelSize(int(size))
+        font.setBold(bold)
+        p.setFont(font)
+        p.setPen(QColor(color))
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WordWrap)
+        rect = p.boundingRect(QRectF(x, y, w, 10000), text, option)
+        p.drawText(QRectF(x, y, w, rect.height() + 4), text, option)
+        y += rect.height() + size * gap
+
+    block("第四章  不定积分", unit * 1.9, bold=True, gap=0.6)
+    block("§4.2  换元积分法", unit * 1.35, "#2c2c2e", True, 0.8)
+    block("定理 1（第一类换元法）设 f(u) 具有原函数 F(u)，u = φ(x) 可导，则有换元公式"
+          "  ∫ f[φ(x)] φ′(x) dx = [∫ f(u) du]_{u=φ(x)} = F[φ(x)] + C。", unit)
+    block("这个方法的关键是把被积表达式凑成 f[φ(x)] dφ(x) 的形式，因此也叫“凑微分法”。"
+          "使用时先观察被积函数中哪一部分的导数也出现在被积式中。", unit)
+    block("例 1  求 ∫ 2cos 2x dx。", unit, bold=True, gap=0.4)
+    block("解  被积函数中 cos 2x 是复合函数，令 u = 2x，则 du = 2 dx，于是"
+          "  ∫ 2cos 2x dx = ∫ cos u du = sin u + C = sin 2x + C。", unit)
+    block("例 2  求 ∫ x / (1 + x²) dx。", unit, bold=True, gap=0.4)
+    block("解  因为 d(1 + x²) = 2x dx，所以"
+          "  ∫ x / (1 + x²) dx = ½ ∫ d(1 + x²) / (1 + x²) = ½ ln(1 + x²) + C。", unit)
+    block("注  熟练以后可以不写出中间变量 u，直接凑微分计算。常用的凑微分形式有："
+          "dx = (1/a) d(ax + b)，x dx = ½ d(x²)，(1/x) dx = d(ln x)，eˣ dx = d(eˣ)，"
+          "cos x dx = d(sin x)，sec²x dx = d(tan x) 等。", unit, "#3a3a3c")
+    block("例 3  求 ∫ tan x dx。", unit, bold=True, gap=0.4)
+    block("解  ∫ tan x dx = ∫ sin x / cos x dx = −∫ d(cos x) / cos x = −ln|cos x| + C。", unit)
+    p.end()
+    return pix
+
+
 class BlackoutOverlay(QWidget):
     """A full-screen opaque blackout showing only the four characters 注意隐私.
 
@@ -338,9 +582,17 @@ class BlackoutOverlay(QWidget):
     def __init__(self, owner, geometry):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.owner = owner
+        self.retired = False
         self.setObjectName("overlay")
         self.setGeometry(geometry)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # Disguise mode: a believable "studying" screen, no text that gives it away.
+        self.disguise = None
+        if getattr(owner, "cover_mode", "black") == "disguise":
+            self.disguise = owner.cover_pixmap(geometry.width(), geometry.height())
+        if self.disguise is not None:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
         self.setCursor(Qt.CursorShape.BlankCursor)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 24, 24, 24)
@@ -348,7 +600,7 @@ class BlackoutOverlay(QWidget):
         title = QLabel("注意隐私")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         size = max(72, min(geometry.width(), geometry.height()) // 6)
-        font = QFont("Microsoft YaHei UI")
+        font = QFont(UI_FONT)
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, size * 0.14)
         title.setFont(font)
         # font-size must come from the stylesheet: the global QWidget rule would
@@ -359,7 +611,8 @@ class BlackoutOverlay(QWidget):
         )
         outer.addWidget(title)
         outer.addStretch()
-        hint = QLabel("Esc 撤防（需手动重新布防） · 其他任意键暂离")
+        hint = QLabel("Esc 撤防（需手动重新布防） · 其他任意键暂离"
+                      + (" · 按键没反应时先点一下黑屏" if sys.platform == "darwin" else ""))
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setStyleSheet("color: #39434d; font-size: 13px; background: transparent;")
         outer.addWidget(hint)
@@ -367,11 +620,30 @@ class BlackoutOverlay(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(0, 0, 0))
+        if self.disguise is not None:
+            scaled = getattr(self, "_scaled", None)
+            if scaled is None or getattr(self, "_scaled_for", None) != self.size():
+                # Scale once per size, not on every repaint.
+                scaled = self.disguise.scaled(
+                    self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation)
+                self._scaled, self._scaled_for = scaled, self.size()
+            p.drawPixmap((self.width() - scaled.width()) // 2,
+                         (self.height() - scaled.height()) // 2, scaled)
 
     def present(self):
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        if _native_mac():
+            # Never activate the app (see macos.raise_blackout_window): the
+            # video app stays in front and Stage Manager does not switch.
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            if not self.isVisible():
+                macos.prepare_cover_window(self)
+            self.show()
+            macos.raise_blackout_window(self)
+        else:
+            self.show()
+            self.raise_()
+            self.activateWindow()
         try:
             self.grabKeyboard()
         except Exception:
@@ -383,12 +655,226 @@ class BlackoutOverlay(QWidget):
         except Exception:
             pass
 
+    def retire(self):
+        """Stop reacting to keys and clicks; the cover may linger briefly."""
+        self.retired = True
+        self.release()
+
+    def discard(self):
+        self.hide()
+        self.deleteLater()
+
+    # Modifier keys alone never dismiss: pressing ⌃ / ⌘ on the way to the
+    # cover shortcut (or by accident) must not close the cover.
+    MODIFIER_KEYS = (
+        Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Meta, Qt.Key.Key_Alt,
+        Qt.Key.Key_AltGr, Qt.Key.Key_CapsLock, Qt.Key.Key_NumLock, Qt.Key.Key_unknown,
+    )
+
     def keyPressEvent(self, event):
+        if self.retired:
+            return
+        if event.isAutoRepeat() or event.key() in self.MODIFIER_KEYS:
+            return
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+            return  # a shortcut such as ⌃⌘B is handled by the global hot key
         self.owner.handle_blackout_key(event.key())
+
+    def mousePressEvent(self, event):
+        # If a key ever misses the cover, a click makes it the key window
+        # again (still without activating the app).
+        if _native_mac() and not self.retired:
+            macos.raise_blackout_window(self)
+            try:
+                self.grabKeyboard()
+            except Exception:
+                pass
 
     def closeEvent(self, event):
         event.ignore()
-        self.owner.handle_blackout_key(Qt.Key.Key_Space)
+        if not self.retired:
+            self.owner.handle_blackout_key(Qt.Key.Key_Space)
+
+
+class MiniWindow(QWidget):
+    """Mini mode: a small floating preview with the live status.
+
+    It floats above other windows on every Space (and over full-screen apps),
+    never activates the app when clicked or dragged, and stays below the cover.
+    Drag it anywhere; drag the corner to resize; double-click to go back to the
+    main window. The preview can be folded away to leave just the status bar.
+    """
+
+    IDLE = "未在监测"
+    DEFAULT_SIZE = QSize(320, 228)
+
+    def __init__(self, owner):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self.owner = owner
+        self.prepared = False
+        self._drag = None
+        self._full_height = self.DEFAULT_SIZE.height()
+        self.setWindowTitle("隐私卫士 · 小窗")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
+        self.setToolTip("拖动移动 · 拖右下角改大小 · 双击回到主窗口")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.frame = QFrame()
+        self.frame.setObjectName("mini")
+        outer.addWidget(self.frame)
+        box = QVBoxLayout(self.frame)
+        box.setContentsMargins(10, 8, 8, 10)
+        box.setSpacing(8)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        pill = QFrame()
+        pill.setObjectName("pill")
+        pill_row = QHBoxLayout(pill)
+        pill_row.setContentsMargins(8, 2, 10, 2)
+        pill_row.setSpacing(5)
+        dot = label("●", "dot")
+        pill_row.addWidget(dot)
+        self.status = StatusLabel(owner.status_label.text(), pill, dot)
+        pill_row.addWidget(self.status)
+        bar.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.count = label("人脸 —", "minicap")
+        bar.addWidget(self.count)
+        self.rec = label("● 录像", "minirec")
+        self.rec.hide()
+        bar.addWidget(self.rec)
+        bar.addStretch()
+        self.fold_button = QPushButton("隐藏画面")
+        self.fold_button.setToolTip("只留状态条（不画预览，更省电）")
+        self.fold_button.clicked.connect(lambda: self.set_preview(not self.preview_on))
+        self.expand_button = QPushButton("主窗口")
+        self.expand_button.setToolTip("回到主窗口")
+        self.expand_button.clicked.connect(owner.exit_mini_mode)
+        for button in (self.fold_button, self.expand_button):
+            button.setObjectName("minibtn")
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            bar.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.addLayout(bar)
+
+        self.view = CameraView()
+        self.view.setMinimumSize(200, 112)
+        self.view.set_idle(self.IDLE)
+        grip_row = QVBoxLayout(self.view)
+        grip_row.setContentsMargins(0, 0, 2, 2)
+        grip_row.addStretch()
+        self.grip = QSizeGrip(self)
+        self.grip.setFixedSize(14, 14)
+        self.grip.setToolTip("拖动改大小")
+        grip_row.addWidget(self.grip, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        box.addWidget(self.view, 1)
+
+        self.preview_on = bool(owner.settings.get("mini_preview", True))
+        self.set_preview(self.preview_on, remember=False)
+
+    # ---- appearance ----------------------------------------------------------
+    def apply_theme(self):
+        self.view.apply_theme()
+
+    def set_preview(self, on, remember=True):
+        on = bool(on)
+        if not on and self.preview_on and self.isVisible():
+            self._full_height = self.height()  # come back to the same size
+        self.preview_on = on
+        self.view.setVisible(on)
+        self.fold_button.setText("隐藏画面" if on else "显示画面")
+        if on:
+            self.setMinimumSize(240, 170)
+            self.setMaximumSize(16777215, 16777215)
+            if self.isVisible():
+                self.resize(self.width(), max(self._full_height, 170))
+        else:
+            self.view.set_idle(self.IDLE if not self.owner.active else "")
+            self.frame.layout().activate()
+            self.setMinimumWidth(240)
+            self.setMaximumWidth(16777215)
+            self.setFixedHeight(self.frame.sizeHint().height())
+        if remember:
+            self.owner.settings["mini_preview"] = on
+
+    def sync(self):
+        """Mirror the main window's status, face count and recording state."""
+        owner = self.owner
+        self.status.setText(owner.status_label.text())
+        self.status.setToolTip(owner.status_hint.text())
+        self.count.setText(f"人脸 {owner.count_label.text()}")
+        self.rec.setVisible(bool(owner.rec.active))
+        self.rec.setToolTip(owner.rec_label.text())
+
+    # ---- placement -----------------------------------------------------------
+    def place(self):
+        """Restore the remembered spot, or the top-right corner of the screen."""
+        saved = self.owner.settings.get("mini_geometry") or []
+        rect = None
+        if isinstance(saved, (list, tuple)) and len(saved) == 4:
+            try:
+                rect = QRect(*(int(v) for v in saved))
+            except (TypeError, ValueError):
+                rect = None
+        screens = [screen.availableGeometry() for screen in QApplication.screens()]
+        if rect is not None and rect.width() > 0 and any(area.intersects(rect) for area in screens):
+            if self.preview_on:
+                self.resize(rect.size())
+                self._full_height = rect.height()
+            else:
+                self.resize(rect.width(), self.height())
+            self.move(rect.topLeft())
+            return
+        self.resize(self.DEFAULT_SIZE if self.preview_on else QSize(self.DEFAULT_SIZE.width(), self.height()))
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            self.move(area.right() - self.width() - 16, area.top() + 16)
+
+    def remember(self):
+        geo = self.geometry()
+        height = geo.height() if self.preview_on else self._full_height
+        self.owner.settings["mini_geometry"] = [geo.x(), geo.y(), geo.width(), height]
+
+    def present(self):
+        if _native_mac() and not self.prepared:
+            macos.prepare_mini_window(self)  # must precede the first show()
+        self.prepared = True
+        self.show()
+
+    # ---- mouse ---------------------------------------------------------------
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        handle = self.windowHandle()
+        if handle is not None and handle.startSystemMove():
+            self._drag = None
+            return
+        self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+        self.remember()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.owner.exit_mini_mode()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self.isVisible():
+            self.remember()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.isVisible():
+            self.remember()
 
 
 class MergeBridge(QObject):
@@ -494,6 +980,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = storage.load_settings()
         set_theme(self.settings.get("theme", DEFAULT_THEME))
+        set_accent(str(self.settings.get("accent_color", "") or ""))
         self.worker = None
         self.active = False
         self.closing = False
@@ -507,7 +994,7 @@ class MainWindow(QMainWindow):
         # Arming, recording and guard state.
         self.arm = ArmState()
         self.rec = RecordingController(self)
-        self.screen_grab_fn = None  # None -> ScreenRecorder uses the Windows GDI
+        self.screen_grab_fn = None  # None -> system screen capture (ScreenCaptureKit on macOS)
         self.record_2p_off = float(self.settings.get("record_2p_off", 3.0))
         self.guard_off = float(self.settings.get("guard_off", 5.0))
         self.max_segment_min = float(self.settings.get("max_segment_min", 0.0))
@@ -517,6 +1004,26 @@ class MainWindow(QMainWindow):
         # Owner recognized alone for 1.5 s while a blackout is up -> close it.
         self.owner_clear_trigger = HoldTrigger(on_seconds=1.5, off_seconds=0.0)
         self.auto_close_owner = bool(self.settings.get("auto_close_owner", True))
+        self.mute_on_blackout = bool(self.settings.get("mute_on_blackout", True))
+        # Real system mute only on a real macOS desktop (never in tests).
+        self.system_mute = macos.SystemMute() if _native_mac() else None
+        self.cover_mode = self.settings.get("cover_mode", "black")
+        if self.cover_mode not in ("black", "disguise"):
+            self.cover_mode = "black"
+        self.disguise_image = str(self.settings.get("disguise_image", "") or "")
+        self.near_face_ratio = float(self.settings.get("near_face_ratio", 0.0) or 0.0)
+        self.hide_mirroring = bool(self.settings.get("hide_mirroring", True))
+        self.hotkey_name = self.settings.get("hotkey", macos.DEFAULT_HOTKEY)
+        if self.hotkey_name not in macos.HOTKEYS:
+            self.hotkey_name = macos.DEFAULT_HOTKEY
+        # Real app hiding / global shortcut only on a real macOS desktop.
+        self.app_hider = macos.AppHider() if _native_mac() else None
+        self.hotkey = None
+        if _native_mac():
+            try:
+                self.hotkey = macos.GlobalHotKey(lambda: QTimer.singleShot(0, self.toggle_cover))
+            except Exception:
+                self.hotkey = None
         self.guard_snapshot = bool(self.settings.get("guard_snapshot", True))
         self.auto_merge = bool(self.settings.get("auto_merge", True))
         self.merge_bridge = MergeBridge()
@@ -531,6 +1038,7 @@ class MainWindow(QMainWindow):
         self.manual_recording = False
         self.enrolling = False
         self.enroll_samples = []
+        self.enroll_buckets = {key: [] for key, _, _ in ENROLL_PLAN}
 
         self.auto_record_2p = bool(self.settings.get("auto_record_2p", True))
         self.record_screen_on_2p = bool(self.settings.get("record_screen_on_2p", False))
@@ -542,6 +1050,7 @@ class MainWindow(QMainWindow):
         self.snapshot_count = 0
         self.last_snapshot = ""
         self.paths_revealed = False  # file paths are hidden until unlocked
+        self.mini = None  # mini mode window, created on first use
         self._io_threads = []
         # A hand-edited or stale profile must never merge the two folders.
         for key in ("snapshots_dir", "recordings_dir"):
@@ -550,8 +1059,8 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("隐私卫士 · Privacy Guard")
         self.setWindowIcon(make_icon())
-        self.resize(1180, 840)
-        self.setMinimumSize(860, 560)
+        self.resize(1160, 760)
+        self.setMinimumSize(920, 600)
         root = QWidget()
         root.setObjectName("root")
         self.setCentralWidget(root)
@@ -560,7 +1069,7 @@ class MainWindow(QMainWindow):
         shell.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(196)
+        sidebar.setFixedWidth(176)
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(20, 30, 20, 24)
         brand = label("隐私卫士", "brand")
@@ -577,15 +1086,15 @@ class MainWindow(QMainWindow):
             side.addWidget(button)
         self.nav_monitor.setChecked(True)
         side.addStretch()
-        side.addWidget(label("●  离线检测", "eyebrow"))
-        side.addSpacing(8)
-        side.addWidget(label("画面仅在本机处理\n录像只存本机，不上传", "small", True))
+        offline = label("●  本机离线处理", "eyebrow")
+        offline.setToolTip("画面只在本机分析，录像只存本机，不上传")
+        side.addWidget(offline)
         if storage.PORTABLE:
             side.addSpacing(8)
             side.addWidget(label("●  便携模式", "eyebrow"))
             side.addWidget(label("数据保存在程序目录的\ndata 文件夹", "small", True))
-        side.addSpacing(20)
-        side.addWidget(label("v2.7 · YuNet + SFace", "small"))
+        side.addSpacing(6)
+        side.addWidget(label("v2.11 Mac", "small"))
         shell.addWidget(sidebar)
         self.pages = QStackedWidget()
         shell.addWidget(self.pages, 1)
@@ -598,11 +1107,18 @@ class MainWindow(QMainWindow):
             self.pages.addWidget(scroll)
         for index, button in enumerate(self.nav_buttons):
             button.clicked.connect(lambda _=False, i=index: self.navigate(i))
+        self.status_label.listener = lambda _text: self.sync_mini()
         self.build_tray()
         app = QApplication.instance()
         app.screenAdded.connect(self.on_screen_added)
         app.screenRemoved.connect(self.on_screen_removed)
 
+        # Automatic camera reconnect (after sleep/wake or a busy camera).
+        self.reconnecting = False
+        self.reconnect_attempt = 0
+        self.reconnect_timer = QTimer(self)
+        self.reconnect_timer.setSingleShot(True)
+        self.reconnect_timer.timeout.connect(self.retry_camera)
         self.arm_timer = QTimer(self)
         self.arm_timer.setInterval(500)
         self.arm_timer.timeout.connect(self.arm_tick)
@@ -614,165 +1130,142 @@ class MainWindow(QMainWindow):
 
     def navigate(self, index):
         self.pages.setCurrentIndex(index)
+        if index == 1:
+            self.refresh_permissions()
         for position, button in enumerate(self.nav_buttons):
             button.setChecked(position == index)
 
     def build_monitor(self):
+        """Live view: a slim status bar, a large camera preview, one control bar."""
         page = QWidget()
         content = QVBoxLayout(page)
-        content.setContentsMargins(30, 27, 30, 22)
-        content.setSpacing(19)
+        content.setContentsMargins(28, 22, 28, 22)
+        content.setSpacing(14)
+
+        # Header: page title, status pill, hint; quick tools on the right.
         header = QHBoxLayout()
-        headings = QVBoxLayout()
-        headings.addWidget(label("让屏幕上的隐私，多一份守护", "heading"))
-        headings.addSpacing(5)
-        headings.addWidget(label("多人时全屏「注意隐私」，并可无感录像、录音与抓拍取证。", "muted"))
-        header.addLayout(headings)
-        header.addStretch()
-        self.tray_button = QPushButton("收起到托盘")
-        self.tray_button.setObjectName("quiet")
+        header.setSpacing(12)
+        header.addWidget(label("实时监测", "title"))
+        pill = QFrame()
+        pill.setObjectName("pill")
+        pill_row = QHBoxLayout(pill)
+        pill_row.setContentsMargins(10, 3, 12, 3)
+        pill_row.setSpacing(6)
+        dot = label("●", "dot")
+        pill_row.addWidget(dot)
+        self.status_label = StatusLabel("待开启", pill, dot)
+        pill_row.addWidget(self.status_label)
+        header.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.status_hint = label("准备好后，开启摄像头", "small", True)
+        header.addWidget(self.status_hint, 1)
+        self.manual_rec_toggle = QPushButton("手动录像")
+        self.manual_rec_toggle.setObjectName("tool")
+        self.manual_rec_toggle.setCheckable(True)
+        self.manual_rec_toggle.setToolTip("摄像头＋屏幕，再点一次停止")
+        self.manual_rec_toggle.toggled.connect(self._refresh_manual_rec_text)
+        self.manual_rec_toggle.clicked.connect(self.on_manual_rec_toggled)
+        self.snap_button = QPushButton("抓拍")
+        self.snap_button.setToolTip("摄像头照片（监测中）＋屏幕截图")
+        self.snap_button.clicked.connect(self.manual_snapshot)
+        self.test_button = QPushButton("预览遮挡")
+        self.test_button.setToolTip("显示一次遮挡效果，按任意键关闭")
+        self.test_button.clicked.connect(lambda: self.show_alert(2, is_test=True))
+        self.mini_button = QPushButton("小窗")
+        self.mini_button.setToolTip("缩成一个浮在最上面的小预览窗，可以边看视频边看状态")
+        self.mini_button.clicked.connect(self.enter_mini_mode)
+        self.tray_button = QPushButton("收起")
+        self.tray_button.setToolTip("收起到屏幕顶部菜单栏，继续在后台监测")
         self.tray_button.clicked.connect(self.hide_to_tray)
-        header.addWidget(self.tray_button)
+        for button in (self.manual_rec_toggle, self.snap_button, self.test_button,
+                       self.mini_button, self.tray_button):
+            button.setObjectName("tool")
+            header.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         content.addLayout(header)
 
-        metrics = QHBoxLayout()
-        metrics.setSpacing(13)
-        status_card = card()
-        status_layout = QVBoxLayout(status_card)
-        status_layout.setContentsMargins(20, 16, 20, 16)
-        status_layout.addWidget(label("监测状态", "muted"))
-        self.status_label = label("待开启", "status")
-        status_layout.addWidget(self.status_label)
-        self.status_hint = label("准备好后，开启摄像头", "small", True)
-        status_layout.addWidget(self.status_hint)
-        self.rec_label = label("", "rec")
-        status_layout.addWidget(self.rec_label)
-        metrics.addWidget(status_card, 2)
-        for heading, value, note, attr in [
-            ("当前人脸", "—", "两张及以上触发", "count_label"),
-            ("本次提醒", "0", "全屏黑屏提示次数", "alerts_label"),
-        ]:
-            item = card()
-            layout = QVBoxLayout(item)
-            layout.setContentsMargins(20, 12, 20, 12)
-            layout.addWidget(label(heading, "muted"))
-            number = label(value, "number")
-            setattr(self, attr, number)
-            layout.addWidget(number)
-            layout.addWidget(label(note, "small"))
-            metrics.addWidget(item, 1)
-        content.addLayout(metrics)
-
-        middle = QHBoxLayout()
-        middle.setSpacing(17)
-        preview_card = card()
-        preview_layout = QVBoxLayout(preview_card)
-        preview_layout.setContentsMargins(16, 15, 16, 13)
-        row = QHBoxLayout()
-        row.addWidget(label("摄像头预览"))
-        row.addStretch()
-        row.addWidget(label("LOCAL ONLY", "eyebrow"))
-        preview_layout.addLayout(row)
-        preview_layout.addSpacing(5)
+        # The preview gets almost all the room; live numbers float on it.
         self.camera_view = CameraView()
-        preview_layout.addWidget(self.camera_view, 1)
-        preview_layout.addWidget(label("绿框为本人、红框为陌生人（开启卫兵模式后）。预览本身不保存。", "small", True))
-        middle.addWidget(preview_card, 3)
-        middle.addWidget(self.build_controls())
-        content.addLayout(middle, 1)
-
-        foot = card()
-        foot_layout = QHBoxLayout(foot)
-        foot_layout.setContentsMargins(17, 13, 17, 13)
-        foot_layout.addWidget(label("i", "eyebrow"))
-        foot_layout.addSpacing(7)
-        foot_layout.addWidget(label("黑屏时按 Esc 撤防（需手动重新布防），按其他任意键暂离、到时自动布防。录像为无感模式，文件带时间戳，仅存本机。", "muted", True), 1)
-        content.addWidget(foot)
+        self.camera_view.setToolTip("开启卫兵模式后：绿框本人、红框陌生人、黄框侧脸看不清（不算陌生人）；灰框太远不计。预览本身不保存。")
+        hud = QVBoxLayout(self.camera_view)
+        hud.setContentsMargins(14, 14, 14, 14)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        for caption, value, attr in (("人脸", "—", "count_label"), ("提醒", "0", "alerts_label")):
+            chip = QFrame()
+            chip.setObjectName("hud")
+            chip_row = QHBoxLayout(chip)
+            chip_row.setContentsMargins(10, 4, 10, 4)
+            chip_row.setSpacing(6)
+            chip_row.addWidget(label(caption, "hudcap"))
+            number = label(value, "hudnum")
+            setattr(self, attr, number)
+            chip_row.addWidget(number)
+            top.addWidget(chip)
+        top.addStretch()
+        self.rec_label = label("", "recchip")
+        self.rec_label.hide()
+        top.addWidget(self.rec_label)
+        hud.addLayout(top)
+        hud.addStretch()
+        content.addWidget(self.camera_view, 1)
+        content.addWidget(self.build_controls())
         return page
 
     def build_controls(self):
+        """One horizontal bar: camera + start | arming | guard mode."""
         controls = card()
-        controls.setFixedWidth(300)
-        box = QVBoxLayout(controls)
-        box.setContentsMargins(20, 18, 20, 16)
-        box.setSpacing(10)
+        bar = QHBoxLayout(controls)
+        bar.setContentsMargins(16, 12, 16, 12)
+        bar.setSpacing(14)
 
-        box.addWidget(label("监测", "section"))
         self.camera_combo = QComboBox()
-        for i in range(5):
-            self.camera_combo.addItem(f"摄像头 {i}" + ("（默认）" if i == 0 else ""), i)
-        self.camera_combo.setCurrentIndex(int(self.settings.get("camera_index", 0)) % 5)
-        box.addWidget(self.camera_combo)
+        names = macos.camera_names()
+        for i in range(max(5, len(names))):
+            text = f"{i} · {names[i]}" if i < len(names) else (
+                f"摄像头 {i}" + ("（默认）" if i == 0 else ""))
+            self.camera_combo.addItem(text, i)
+        self.camera_combo.setCurrentIndex(int(self.settings.get("camera_index", 0)) % self.camera_combo.count())
+        self.camera_combo.setMinimumWidth(170)
+        self.camera_combo.setMaximumWidth(230)
+        bar.addWidget(self.camera_combo)
         self.start_button = QPushButton("开始监测")
         self.start_button.setObjectName("primary")
-        self.start_button.setMinimumHeight(46)
+        self.start_button.setMinimumSize(124, 40)
         self.start_button.clicked.connect(self.toggle_monitoring)
-        box.addWidget(self.start_button)
+        bar.addWidget(self.start_button)
 
-        # Arm state and its one action share a row; the button only shows
-        # when there is something to do (disarmed or away).
-        box.addSpacing(4)
-        box.addWidget(divider())
-        arm_row = QHBoxLayout()
+        bar.addWidget(vdivider())
         arm_text = QVBoxLayout()
-        arm_text.setSpacing(2)
+        arm_text.setSpacing(1)
         arm_text.addWidget(label("布防", "rowtitle"))
         self.arm_label = label("布防中", "small", True)
         arm_text.addWidget(self.arm_label)
-        arm_row.addLayout(arm_text, 1)
+        bar.addLayout(arm_text, 1)
+        # Only shows when there is something to do (disarmed or away).
         self.rearm_button = QPushButton("重新布防")
         self.rearm_button.setObjectName("chip")
         self.rearm_button.clicked.connect(self.manual_arm)
-        arm_row.addWidget(self.rearm_button, 0, Qt.AlignmentFlag.AlignVCenter)
-        box.addLayout(arm_row)
+        bar.addWidget(self.rearm_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        # Guard mode: one switch, with enrolling as a small link beside it.
-        box.addWidget(divider())
-        guard_row = QHBoxLayout()
+        bar.addWidget(vdivider())
         guard_text = QVBoxLayout()
-        guard_text.setSpacing(2)
+        guard_text.setSpacing(1)
         guard_title = QHBoxLayout()
-        guard_title.setSpacing(4)
+        guard_title.setSpacing(2)
         guard_title.addWidget(label("卫兵模式", "rowtitle"))
         self.enroll_button = QPushButton("录入面孔")
         self.enroll_button.setObjectName("link")
-        self.enroll_button.setToolTip("录入本人面孔（需先开始监测，约 15 秒）")
+        self.enroll_button.setToolTip("录入本人面孔：先正对摄像头，再慢慢左右转头（需先开始监测，最多 25 秒）")
         self.enroll_button.clicked.connect(self.start_enroll)
         guard_title.addWidget(self.enroll_button)
         guard_title.addStretch()
         guard_text.addLayout(guard_title)
         self.enroll_status = label("", "small", True)
         guard_text.addWidget(self.enroll_status)
-        guard_row.addLayout(guard_text, 1)
+        bar.addLayout(guard_text, 1)
         self.guard_toggle = Switch()
         self.guard_toggle.setToolTip("只有一个非本人独自在屏幕前时，先抓拍再录摄像头＋屏幕")
         self.guard_toggle.clicked.connect(self.on_guard_toggled)
-        guard_row.addWidget(self.guard_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
-        box.addLayout(guard_row)
-
-        box.addWidget(divider())
-        box.addWidget(label("快捷操作", "rowtitle"))
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.manual_rec_toggle = QPushButton("手动录像")
-        self.manual_rec_toggle.setObjectName("action")
-        self.manual_rec_toggle.setCheckable(True)
-        self.manual_rec_toggle.setToolTip("摄像头＋屏幕，再点一次停止")
-        self.manual_rec_toggle.toggled.connect(self._refresh_manual_rec_text)
-        self.manual_rec_toggle.clicked.connect(self.on_manual_rec_toggled)
-        actions.addWidget(self.manual_rec_toggle, 1)
-        self.snap_button = QPushButton("立即抓拍")
-        self.snap_button.setObjectName("action")
-        self.snap_button.setToolTip("摄像头照片（监测中）＋屏幕截图")
-        self.snap_button.clicked.connect(self.manual_snapshot)
-        actions.addWidget(self.snap_button, 1)
-        box.addLayout(actions)
-        self.test_button = QPushButton("预览黑屏效果")
-        self.test_button.setObjectName("link")
-        self.test_button.setToolTip("显示一次全屏黑屏提示，按任意键关闭")
-        self.test_button.clicked.connect(lambda: self.show_alert(2, is_test=True))
-        box.addWidget(self.test_button, 0, Qt.AlignmentFlag.AlignLeft)
-        box.addStretch()
+        bar.addWidget(self.guard_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
         return controls
 
     def _refresh_manual_rec_text(self, checked):
@@ -875,7 +1368,7 @@ class MainWindow(QMainWindow):
         box.addSpacing(2)
 
         # --- detection & blackout ---
-        rows = self._section(box, "检测与黑屏", "置信度与提示时长在下次「开始监测」时生效，其余即时生效。")
+        rows = self._section(box, "检测与遮挡", "置信度与提示时长在下次「开始监测」时生效，其余即时生效。")
         self.duration_combo = self._combo(
             [("0.8 秒 · 灵敏", 0.8), ("1.5 秒 · 标准", 1.5), ("2.5 秒 · 稳定", 2.5)],
             lambda *_: self.save_current_settings())
@@ -894,6 +1387,38 @@ class MainWindow(QMainWindow):
                   self._stepper(self.rearm_spin))
         self.autoclose_toggle = Switch()
         self.autoclose_toggle.clicked.connect(self.on_autoclose_toggled)
+        self.cover_combo = self._combo(
+            [("黑屏「注意隐私」", "black"), ("伪装画面", "disguise")], self.on_cover_mode_changed)
+        self._row(rows, "遮挡方式", "伪装画面看起来像在看学习资料，不会让人一眼看出你在躲", self.cover_combo)
+        self.disguise_label = label("", "small", True)
+        disguise_button = QToolButton()
+        disguise_button.setText("更换…")
+        disguise_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        disguise_menu = QMenu(disguise_button)
+        disguise_menu.addAction("选择图片…", self.choose_disguise_image)
+        disguise_menu.addAction("用内置的学习资料", self.use_builtin_disguise)
+        disguise_menu.addAction("预览遮挡效果", self.preview_cover)
+        disguise_button.setMenu(disguise_menu)
+        self._row(rows, "伪装图片", control=disguise_button, hint_label=self.disguise_label)
+        self.near_combo = self._combo(list(NEAR_FACE_PRESETS), self.on_near_changed)
+        self._row(rows, "只算靠近的人脸",
+                  "太远的人不算（预览里画灰框）；距离按笔记本摄像头估算，可在预览里看灰框调整",
+                  self.near_combo)
+        self.hotkey_status = label("", "small", True)
+        self.hotkey_combo = self._combo(
+            [(text, name) for name, (text, _, _) in macos.HOTKEYS.items()], self.on_hotkey_changed, 120)
+        self._row(rows, "一键遮挡快捷键", control=self.hotkey_combo, hint_label=self.hotkey_status)
+        QTimer.singleShot(0, self.apply_hotkey)
+        self.mute_toggle = Switch()
+        self.mute_toggle.clicked.connect(self.on_mute_toggled)
+        self._row(rows, "遮挡时静音",
+                  "遮挡期间把 Mac 静音（如 iPhone 镜像里的视频声音），恢复后放回；原本就静音则不动",
+                  self.mute_toggle)
+        self.hide_mirroring_toggle = Switch()
+        self.hide_mirroring_toggle.clicked.connect(self.on_hide_mirroring_toggled)
+        self._row(rows, "遮挡时收起 iPhone 镜像",
+                  "遮挡时把 iPhone 镜像窗口藏起来，恢复后放回并回到它，可以接着看",
+                  self.hide_mirroring_toggle)
         self._row(rows, "人走后只剩本人时自动关闭黑屏",
                   "需已录入本人面孔；只剩本人约 1.5 秒后关闭，只剩陌生人或无人时保持",
                   self.autoclose_toggle)
@@ -906,7 +1431,7 @@ class MainWindow(QMainWindow):
         self._row(rows, "检测到两人时自动录像", "人数达到两人约 0.6 秒后开始", self.rec2p_combo)
         self.audio_toggle = Switch()
         self.audio_toggle.clicked.connect(self.on_audio_toggled)
-        self._row(rows, "录像时同时录音", "麦克风，保存为同一文件夹的 audio.wav；首次需在 Windows 设置中允许",
+        self._row(rows, "录像时同时录音", "麦克风，保存为同一文件夹的 audio.wav；首次会弹出 macOS 麦克风授权",
                   self.audio_toggle)
         self.rec2p_off_spin = self._spin(self.record_2p_off, 0.5, 60.0, 0.5, 1, self.on_rec2p_off_changed, " 秒")
         self._row(rows, "两人录像停止延迟", "人数少于两人持续这么久后停止",
@@ -925,8 +1450,8 @@ class MainWindow(QMainWindow):
 
         # --- merging into one video ---
         rows = self._section(box, "合成一个视频",
-                             "屏幕铺满、摄像头在右下角，按录制时间对齐录音；检查无误后原文件移入回收站"
-                             "（U 盘、网络位置没有回收站，原文件保留）。")
+                             "屏幕铺满、摄像头在右下角，按录制时间对齐录音；检查无误后原文件移入废纸篓"
+                             "（可还原；网络位置没有废纸篓，原文件保留）。")
         self.merge_toggle = Switch()
         self.merge_toggle.clicked.connect(self.on_merge_toggled)
         self._row(rows, "录像结束后自动合成", "在后台生成同一文件夹内的「合成.mp4」", self.merge_toggle)
@@ -987,13 +1512,74 @@ class MainWindow(QMainWindow):
         self._row(rows, "清理全部录像与截图",
                   "需二级密码＋本人人脸验证（须先开始监测）；永久删除，不可恢复", self.clear_button)
 
+        if sys.platform == "darwin":
+            rows = self._section(box, "macOS 权限",
+                                 "在「系统设置 → 隐私与安全性」里授权；没有录屏权限时，录屏和截屏会跳过，摄像头录像不受影响。")
+            self.perm_labels = {}
+            for key, title in (("camera", "摄像头"), ("mic", "麦克风（录音时需要）"),
+                               ("screen", "录屏与系统录音（录屏、截屏时需要）")):
+                status = label("", "small", True)
+                button = QPushButton("打开系统设置")
+                button.clicked.connect(lambda _=False, k=key: self.open_permission(k))
+                self._row(rows, title, control=button, hint_label=status)
+                self.perm_labels[key] = status
+            self.refresh_permissions()
+
         rows = self._section(box, "外观")
         self.theme_combo = self._combo(
             [(palette["label"], name) for name, palette in THEMES.items()], self.on_theme_changed)
         self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(current_theme())))
         self._row(rows, "配色", "即时生效；黑屏提示始终为纯黑", self.theme_combo)
+        holder = QWidget()
+        swatch_row = QHBoxLayout(holder)
+        swatch_row.setContentsMargins(0, 0, 0, 0)
+        swatch_row.setSpacing(2)
+        self.accent_group = QButtonGroup(self)
+        self.accent_group.setExclusive(True)
+        self.accent_swatches = [Swatch("", "跟随配色（默认）")]
+        self.accent_swatches += [Swatch(color, name) for name, color in ACCENT_PRESETS]
+        self.custom_swatch = Swatch(None, "自定义颜色…")
+        for swatch in self.accent_swatches + [self.custom_swatch]:
+            self.accent_group.addButton(swatch)
+            swatch_row.addWidget(swatch)
+        for swatch in self.accent_swatches:
+            swatch.clicked.connect(lambda _=False, c=swatch.color: self.set_accent_color(c))
+        self.custom_swatch.clicked.connect(self.choose_accent_color)
+        self.accent_hint = label("", "small", True)
+        self._row(rows, "主题色", control=holder, hint_label=self.accent_hint)
+        self.refresh_accent_ui()
         box.addStretch()
         return page
+
+    def set_accent_color(self, color):
+        set_accent(color)
+        self.apply_theme()
+        self.refresh_accent_ui()
+        self.save_current_settings()
+
+    def choose_accent_color(self):
+        start = QColor(current_accent() or theme()["accent"])
+        color = QColorDialog.getColor(start, self, "选一个主题色")
+        if color.isValid():
+            self.set_accent_color(color.name())
+        else:
+            self.refresh_accent_ui()  # cancelled: put the ring back
+
+    def refresh_accent_ui(self):
+        if not hasattr(self, "accent_swatches"):
+            return
+        accent = current_accent()
+        match = next((sw for sw in self.accent_swatches if sw.color == accent), None)
+        custom = match is None
+        self.custom_swatch.color = accent if custom else None
+        self.custom_swatch.setToolTip(f"自定义：{accent}（点击换一个）" if custom else "自定义颜色…")
+        (self.custom_swatch if custom else match).setChecked(True)
+        name = dict((c, n) for n, c in ACCENT_PRESETS).get(accent)
+        self.accent_hint.setText(
+            "按钮、开关、链接和选中项的颜色，即时生效" if not accent else
+            f"当前：{name or '自定义 ' + accent}，即时生效；最左边是跟随配色")
+        for swatch in self.accent_swatches + [self.custom_swatch]:
+            swatch.update()
 
     def build_help(self):
         page = QWidget()
@@ -1002,7 +1588,7 @@ class MainWindow(QMainWindow):
         box.setSpacing(18)
         box.addWidget(label("使用说明", "heading"))
         for title, text in [
-            ("01  开始监测", "选择摄像头并点击「开始监测」。确认摄像头面向使用者及身后的环境；首次使用请允许 Windows 桌面应用访问摄像头。"),
+            ("01  开始监测", "选择摄像头并点击「开始监测」。确认摄像头面向使用者及身后的环境；首次使用 macOS 会询问是否允许访问摄像头，请点「允许」。"),
             ("02  两人触发全屏黑屏", "检测到两张或更多人脸并持续设定时长后，所有屏幕立即变为纯黑并显示「注意隐私」，不显示人数或任何画面内容。"),
             ("03  退出黑屏与布防", "已录入本人面孔时，其他人离开、画面中只剩被识别为本人的一人并持续约 1.5 秒后，黑屏自动关闭并保持布防（可在「录像与设置」关闭此功能）；只剩陌生人或无人时黑屏保持。也可手动：按 Esc 为撤防，之后需手动点击「重新布防」才会再次生效；按其他任意键为暂离，经设定时间（默认 60 秒，可调）后自动重新布防。"),
             ("04  无感录像", "在「录像与设置」把「检测到两人时自动录像」设为「仅摄像头」或「摄像头＋屏幕」，多人出现时自动录像。录像不在桌面显示任何提示，文件带时间戳并仅保存在本机。也可用「手动录像」随时开始。"),
@@ -1011,7 +1597,8 @@ class MainWindow(QMainWindow):
             ("07  录像何时停止", "两人录像在人数少于两人持续设定秒数后停止，卫兵录像在独自陌生人消失持续设定秒数后停止，手动录像需再次点击（或设定自动停止时间）。可设「单段最长录像」在超时后自动分段，避免单个文件过大。以上均在「录像与设置」页调节。"),
             ("08  保存位置", "录像与抓拍分开存放，均可在「录像与设置」页更改，两个文件夹必须不同。默认位于用户目录下 PrivacyGuard\\recordings 与 PrivacyGuard\\snapshots。"),
             ("09  二级密码与一键清理", "在「录像与设置」页可设置二级密码。设置后：更改/查看保存路径、打开文件夹、重新录入本人、关闭卫兵模式都需要密码；路径正常状态下隐藏，点「显示路径」并验证后才显示。「一键清理」会永久删除全部录像与截图，需要密码＋人脸验证（须先开始监测、已录入本人）。此为应用内保护，不能阻止直接访问磁盘文件的人。"),
-            ("10  后台与退出", "点击「收起到托盘」可继续后台运行。右键托盘图标可恢复窗口、停止监测或退出。"),
+            ("10  后台与退出", "点击「收起到菜单栏」可继续后台运行。点屏幕顶部菜单栏里的隐私卫士图标可恢复窗口、停止监测或退出。"),
+            ("11  一键遮挡与伪装", "在任何程序里按快捷键（默认 ⌃⌘B）立刻遮挡屏幕，再按一次或按任意键恢复，不开监测也能用。「录像与设置」里可把遮挡方式改成「伪装画面」：显示一页学习资料（或你自己选的截图），看起来像在学习；还可以设置遮挡时静音、收起 iPhone 镜像，以及只算靠近的人脸（太远的人不触发）。"),
             ("隐私与边界", "使用 OpenCV Zoo 的 YuNet 检测与 SFace 识别，全部在本机离线运行。本人面孔仅保存为本地特征向量，不保存原图，不上传。录音会录下他人声音，请遵守当地关于录音的法律规定。侧脸、口罩、遮挡、暗光可能漏检或影响识别；软件提供隐私辅助，不能保证阻止窥视。"),
         ]:
             section = card()
@@ -1037,6 +1624,7 @@ class MainWindow(QMainWindow):
         """Switch the colour theme live and remember it."""
         set_theme(self.theme_combo.currentData())
         self.apply_theme()
+        self.refresh_accent_ui()
         self.save_current_settings()
 
     def apply_theme(self):
@@ -1048,6 +1636,8 @@ class MainWindow(QMainWindow):
         if self.tray is not None:
             self.tray.setIcon(icon)
         self.camera_view.apply_theme()
+        if self.mini is not None:
+            self.mini.apply_theme()
         self._refresh_source_link()
         self.update()
 
@@ -1060,6 +1650,7 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip("隐私卫士 · 已停止")
         menu = QMenu(self)
         menu.addAction("显示主窗口", self.restore)
+        menu.addAction("小窗模式", self.enter_mini_mode)
         menu.addAction("停止监测", self.stop_monitoring)
         menu.addSeparator()
         menu.addAction("退出", self.close)
@@ -1072,9 +1663,42 @@ class MainWindow(QMainWindow):
             self.hide()
 
     def restore(self):
+        if self.mini_showing():
+            self.mini.remember()
+            self.mini.hide()
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    # ---- mini mode --------------------------------------------------------
+    def enter_mini_mode(self):
+        """Swap the main window for the small floating preview."""
+        if self.mini is None:
+            self.mini = MiniWindow(self)
+        self.sync_mini()
+        if not self.mini.isVisible():
+            self.mini.place()
+        self.mini.present()
+        self.hide()
+
+    def exit_mini_mode(self):
+        self.restore()
+        storage.save_settings(self.settings)
+
+    def mini_showing(self):
+        return self.mini is not None and self.mini.isVisible()
+
+    def sync_mini(self):
+        if self.mini is not None:
+            self.mini.sync()
+
+    def set_preview_idle(self, message=None):
+        if message is None:
+            self.camera_view.set_idle()
+        else:
+            self.camera_view.set_idle(message)
+        if self.mini is not None and self.mini.preview_on:
+            self.mini.view.set_idle(message or MiniWindow.IDLE)
 
     def set_controls(self, monitoring):
         for control in (self.camera_combo, self.duration_combo, self.confidence.holder):
@@ -1098,15 +1722,22 @@ class MainWindow(QMainWindow):
             "snapshot_2p": bool(self.snapshot_2p),
             "snapshot_screen": bool(self.snapshot_screen),
             "auto_close_owner": bool(self.auto_close_owner),
+            "mute_on_blackout": bool(self.mute_on_blackout),
+            "cover_mode": self.cover_mode,
+            "disguise_image": self.disguise_image,
+            "near_face_ratio": float(self.near_face_ratio),
+            "hide_mirroring": bool(self.hide_mirroring),
+            "hotkey": self.hotkey_name,
             "guard_snapshot": bool(self.guard_snapshot),
             "auto_merge": bool(self.auto_merge),
             "theme": current_theme(),
+            "accent_color": current_accent(),
         })
         storage.save_settings(self.settings)
 
     # ---- monitoring lifecycle --------------------------------------------
     def toggle_monitoring(self):
-        if self.worker is not None:
+        if self.worker is not None or self.reconnecting:
             self.stop_monitoring()
         else:
             self.start_monitoring()
@@ -1128,12 +1759,13 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(True)
         self.status_label.setText("正在连接")
         self.status_hint.setText("正在打开摄像头，请稍候")
-        self.camera_view.set_idle("正在连接摄像头…")
+        self.set_preview_idle("正在连接摄像头…")
         recognizer_path = SFACE_MODEL if SFACE_MODEL.is_file() else None
         self.worker = CameraWorker(
             int(self.camera_combo.currentData()), MODEL, self.confidence.value(), recognizer_path
         )
         self.worker.set_guard(self.guard_enabled, self.owner_features, OWNER_MATCH_THRESHOLD)
+        self.worker.set_min_face_ratio(self.near_face_ratio)
         self.worker.opened.connect(self.on_opened)
         self.worker.frame_ready.connect(self.on_frame)
         self.worker.analysis.connect(self.on_analysis)
@@ -1156,17 +1788,26 @@ class MainWindow(QMainWindow):
     def on_frame(self, image, count, timestamp):
         if not self.active or time.monotonic() - timestamp > 1.0:
             return
+        if self.reconnecting:  # the camera is back
+            self.reconnecting = False
+            self.reconnect_attempt = 0
         self.latest_count = count
         self.count_label.setText(str(count))
-        self.camera_view.set_image(image)
+        if image is not None:
+            if self.mini_showing() and self.mini.preview_on:
+                self.mini.view.set_image(image)
+            if self.isVisible():
+                self.camera_view.set_image(image)
+        self.sync_mini()
+        setter = getattr(self.worker, "set_preview", None)
+        if setter is not None:
+            setter(self.preview_on_screen())
         should_alert = self.policy.update(count, timestamp)
         if should_alert:
             if self.snapshot_2p:
                 # Before the blackout opens, so the screenshot shows the real screen.
                 self.take_snapshot("多人")
             if self.arm.armed:
-                if self.overlays:
-                    self.dismiss_alert(mark_incident=False)
                 self.show_alert(count)
             else:
                 # Disarmed or snoozed: acknowledge silently, no blackout shown.
@@ -1181,6 +1822,18 @@ class MainWindow(QMainWindow):
             self.record_2p_trigger.update(count >= 2, timestamp)
         self.update_recording()
         self.refresh_status_text()
+
+    def preview_on_screen(self):
+        """Is the live preview visible to anyone right now?"""
+        if self.overlays:
+            return False  # the cover hides it
+        if self.mini_showing() and self.mini.preview_on:
+            return macos.window_on_screen(self.mini) if _native_mac() else True
+        if not self.isVisible() or self.isMinimized() or self.pages.currentIndex() != 0:
+            return False
+        if _native_mac():
+            return macos.window_on_screen(self)
+        return True
 
     def on_analysis(self, owner_present, stranger_alone, timestamp):
         if not self.active or time.monotonic() - timestamp > 1.0:
@@ -1201,15 +1854,56 @@ class MainWindow(QMainWindow):
         self.owner_clear_trigger.reset()
         self._auto_closed = True
 
-    def on_owner_sample(self, feature):
-        if not self.enrolling or feature is None:
+    @staticmethod
+    def enroll_bucket(yaw):
+        """Which ENROLL_PLAN bucket a sample with this head turn belongs to."""
+        if yaw is None or abs(yaw) <= ENROLL_FRONT_YAW:
+            return "front"
+        if abs(yaw) > ENROLL_MAX_YAW:
+            return None
+        return "left" if yaw < 0 else "right"
+
+    def on_owner_sample(self, sample):
+        if not self.enrolling or sample is None:
             return
-        self.enroll_samples.append(np.asarray(feature, dtype=np.float32).reshape(1, -1))
-        self.enroll_status.setText(f"正在录入本人面孔… {len(self.enroll_samples)}/{ENROLL_TARGET}")
+        feature, yaw = sample if isinstance(sample, tuple) else (sample, None)
+        if feature is None:
+            return
+        bucket = self.enroll_bucket(yaw)
+        plan = {key: count for key, _, count in ENROLL_PLAN}
+        if yaw is None:
+            # No landmarks to tell the angle: fill whatever is still missing.
+            bucket = next((key for key, _, count in ENROLL_PLAN
+                           if len(self.enroll_buckets[key]) < count), None)
+        if bucket is None or len(self.enroll_buckets[bucket]) >= plan[bucket]:
+            return
+        self.enroll_buckets[bucket].append(np.asarray(feature, dtype=np.float32).reshape(1, -1))
+        self.enroll_samples = [f for key, _, _ in ENROLL_PLAN for f in self.enroll_buckets[key]]
+        self.enroll_status.setText(self.enroll_progress_text())
         if len(self.enroll_samples) >= ENROLL_TARGET:
             self.finish_enroll()
 
+    def enroll_progress_text(self):
+        done = {key: len(self.enroll_buckets[key]) for key, _, _ in ENROLL_PLAN}
+        counts = " · ".join(f"{name} {done[key]}/{count}" for key, name, count in ENROLL_PLAN)
+        front = ENROLL_PLAN[0][2]
+        if done["front"] < front:
+            step = "请正对摄像头"
+        else:
+            step = "现在慢慢把头转向左边，再转向右边（像左右看一眼）"
+        return f"正在录入本人面孔…{step}。{counts}"
+
+    # Waits between automatic reconnects: about 1.5 minutes in all.
+    RECONNECT_DELAYS = (2, 3, 5, 10, 10, 10, 10, 10, 10, 10)
+
     def on_error(self, message):
+        if (self.worker is not None and getattr(self.worker, "recoverable", False)
+                and not self.closing and self.reconnect_attempt < len(self.RECONNECT_DELAYS)):
+            self.begin_reconnect(message)
+            return
+        self.reconnecting = False
+        self.reconnect_attempt = 0
+        self.reconnect_timer.stop()
         self.error_message = message
         self.active = False
         self.policy.reset()
@@ -1222,7 +1916,7 @@ class MainWindow(QMainWindow):
         self.status_label.setText("监测未启动")
         self.status_hint.setText(message)
         self.status_hint.setToolTip(message)
-        self.camera_view.set_idle(message)
+        self.set_preview_idle(message)
         if self.tray:
             self.tray.setToolTip("隐私卫士 · 监测不可用")
             if not self.isVisible():
@@ -1236,7 +1930,48 @@ class MainWindow(QMainWindow):
             self.start_button.setEnabled(True)
         self.refresh_security_ui()
 
+    def begin_reconnect(self, message):
+        """Camera lost: release it quietly and try again shortly (no pop-up)."""
+        delay = self.RECONNECT_DELAYS[self.reconnect_attempt]
+        self.reconnect_attempt += 1
+        self.reconnecting = True
+        self.active = False
+        self.policy.reset()
+        self.record_2p_trigger.reset()
+        self.guard_trigger.reset()
+        self.rec.stop()
+        self.manual_recording = False
+        self.dismiss_alert(mark_incident=False)
+        self.count_label.setText("—")
+        self.status_label.setText("正在重连")
+        self.status_hint.setText(
+            f"摄像头暂时没有画面（可能刚唤醒或被占用），{delay} 秒后自动重连"
+            f" · 第 {self.reconnect_attempt}/{len(self.RECONNECT_DELAYS)} 次")
+        self.status_hint.setToolTip(message)
+        self.set_preview_idle("摄像头断开了，正在自动重连…")
+        if self.tray:
+            self.tray.setToolTip("隐私卫士 · 正在重连摄像头")
+        self.start_button.setText("停止监测")
+        self.start_button.setEnabled(True)
+        self._reconnect_delay = delay
+        if self.worker is not None:
+            self.worker.stop()  # on_worker_finished starts the countdown
+        else:
+            self.reconnect_timer.start(delay * 1000)
+
+    def retry_camera(self):
+        if self.reconnecting and self.worker is None and not self.closing:
+            self.start_monitoring()
+
     def stop_monitoring(self):
+        was_waiting = self.reconnecting and self.worker is None
+        self.reconnecting = False
+        self.reconnect_attempt = 0
+        self.reconnect_timer.stop()
+        if was_waiting:  # between reconnect attempts: nothing is running
+            self.error_message = ""
+            self.on_worker_finished()
+            return
         self.active = False
         self.policy.reset()
         self.record_2p_trigger.reset()
@@ -1266,6 +2001,12 @@ class MainWindow(QMainWindow):
         self.rec.stop()
         self.manual_recording = False
         self.dismiss_alert(mark_incident=False)
+        if self.reconnecting and not self.closing:
+            self.reconnect_timer.start(int(getattr(self, "_reconnect_delay", 2) * 1000))
+            self.start_button.setText("停止监测")
+            self.start_button.setEnabled(True)
+            self.refresh_security_ui()
+            return
         self.set_controls(False)
         self.start_button.setText("重新开始" if self.error_message else "开始监测")
         self.start_button.setEnabled(True)
@@ -1273,7 +2014,7 @@ class MainWindow(QMainWindow):
         if not self.error_message:
             self.status_label.setText("已停止")
             self.status_hint.setText("摄像头已释放")
-            self.camera_view.set_idle()
+            self.set_preview_idle()
         if self.tray:
             self.tray.setToolTip("隐私卫士 · 已停止" if not self.error_message else "隐私卫士 · 监测不可用")
         self.refresh_security_ui()
@@ -1282,10 +2023,14 @@ class MainWindow(QMainWindow):
 
     # ---- blackout overlay -------------------------------------------------
     def show_alert(self, count, is_test=False):
-        if self.overlays:
+        already_covered = bool(self.overlays)
+        if already_covered and is_test:
             for overlay in self.overlays:
-                overlay.raise_()
+                overlay.present()  # raise again, never activating the app
             return
+        # A real alert while a cover is already up (e.g. the shortcut cover)
+        # keeps that cover, so iPhone Mirroring does not flash back in view,
+        # but is counted and makes keys snooze / disarm as usual.
         self.overlay_is_test = is_test
         if not is_test:
             self.alert_count += 1
@@ -1296,10 +2041,20 @@ class MainWindow(QMainWindow):
             self._auto_closed = False
             if self.worker is not None and self.owner_features and self.auto_close_owner:
                 self.worker.set_identify(True)
+        if already_covered:
+            for overlay in self.overlays:
+                overlay.present()
+            return
+        if self.app_hider is not None:
+            self.app_hider.remember_front()  # before the cover takes focus
         for screen in QApplication.screens():
             self.add_overlay(screen)
         if self.overlays:
             self.overlays[0].present()
+            if self.mute_on_blackout and self.system_mute is not None:
+                self.system_mute.mute()
+            if self.hide_mirroring and self.app_hider is not None:
+                self.app_hider.hide()
 
     def add_overlay(self, screen):
         overlay = BlackoutOverlay(self, screen.geometry())
@@ -1318,6 +2073,10 @@ class MainWindow(QMainWindow):
             self.overlay_is_test = is_test
             for remaining in QApplication.screens():
                 self.add_overlay(remaining)
+            if self.overlays and self.mute_on_blackout and self.system_mute is not None:
+                self.system_mute.mute()
+            if self.overlays and self.hide_mirroring and self.app_hider is not None:
+                self.app_hider.hide()
 
     def handle_blackout_key(self, key):
         is_test = self.overlay_is_test
@@ -1330,15 +2089,27 @@ class MainWindow(QMainWindow):
         self.dismiss_alert(mark_incident=not is_test)
         self.refresh_arm_status()
 
+    # How long the cover stays up after iPhone Mirroring is put back, so Stage
+    # Manager's window-switch animation happens behind it, not in view.
+    RESTORE_SETTLE_MS = 700
+
     def dismiss_alert(self, mark_incident=True):
         if mark_incident and not self.overlay_is_test:
             self.policy.dismiss()
-        for overlay in self.overlays:
-            overlay.release()
-            overlay.hide()
-            overlay.deleteLater()
-        self.overlays.clear()
+        overlays, self.overlays = self.overlays, []
         self.overlay_is_test = False
+        moved = False
+        if overlays and self.app_hider is not None:
+            # Unhide iPhone Mirroring and refocus the video first, still covered.
+            moved = bool(self.app_hider.restore())
+        for overlay in overlays:
+            overlay.retire()
+            if moved:
+                QTimer.singleShot(self.RESTORE_SETTLE_MS, overlay.discard)
+            else:
+                overlay.discard()
+        if overlays and self.system_mute is not None:
+            self.system_mute.unmute()
         if self.worker is not None:
             self.worker.set_identify(False)
 
@@ -1438,7 +2209,7 @@ class MainWindow(QMainWindow):
             took = True
         if self.snapshot_screen if screen is None else screen:
             try:
-                image = (self.screen_grab_fn or grab_screen_gdi)()
+                image = (self.screen_grab_fn or grab_screen)()
             except Exception:
                 image = None
             if image is not None:
@@ -1504,7 +2275,7 @@ class MainWindow(QMainWindow):
             return 0
         if len(sessions) > 1 and not self._confirm(
                 f"找到 {len(sessions)} 段尚未合成的录像，全部合成吗？\n"
-                "合成成功后，各段原文件会移入回收站。"):
+                "合成成功后，各段原文件会移入废纸篓。"):
             return 0
         queued = sum(1 for p in sessions if self.merge_queue.submit(p, manual=True, delay=0.0))
         self.refresh_merge_status()
@@ -1548,6 +2319,113 @@ class MainWindow(QMainWindow):
         self.merge_status.setText(" · ".join(parts) if parts else
                                   ("选一个录像文件夹，或整个保存位置一次补完" if self.auto_merge
                                    else "自动合成已关闭，可在这里手动合成"))
+
+    def refresh_permissions(self):
+        labels = getattr(self, "perm_labels", None)
+        if not labels:
+            return
+        text = {"authorized": "已允许", "denied": "已拒绝，请到系统设置中打开",
+                "restricted": "被限制（家长控制或公司管理）", "undetermined": "尚未询问，首次使用时会弹出授权"}
+        labels["camera"].setText(text[macos.media_status("camera")])
+        labels["mic"].setText(text[macos.media_status("mic")])
+        labels["screen"].setText("已允许" if macos.screen_capture_allowed()
+                                 else "未允许：点右侧按钮，在列表里打开隐私卫士，然后重启本程序")
+
+    def open_permission(self, key):
+        if key == "screen" and not macos.screen_capture_allowed():
+            macos.request_screen_capture()  # adds the app to the list (system prompt)
+        macos.open_privacy_settings(key)
+
+    def toggle_cover(self):
+        """Global shortcut: cover now (works even when not monitoring); again to uncover."""
+        if self.overlays:
+            self.handle_blackout_key(Qt.Key.Key_Space)
+        else:
+            self.show_alert(0, is_test=True)
+
+    def cover_pixmap(self, width, height):
+        if self.disguise_image:
+            pix = QPixmap(self.disguise_image)
+            if not pix.isNull():
+                return pix
+        return draw_study_page(width, height)
+
+    def on_cover_mode_changed(self, *_):
+        self.cover_mode = self.cover_combo.currentData()
+        self.refresh_disguise_label()
+        self.save_current_settings()
+
+    def choose_disguise_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择伪装图片（建议用一张学习/工作界面的截图）", str(Path.home()),
+            "图片 (*.png *.jpg *.jpeg *.heic *.bmp)")
+        if not path:
+            return
+        if QPixmap(path).isNull():
+            self.disguise_label.setText("这张图片打不开，请换一张 PNG 或 JPG")
+            return
+        self.disguise_image = path
+        self.refresh_disguise_label()
+        self.save_current_settings()
+
+    def use_builtin_disguise(self):
+        self.disguise_image = ""
+        self.refresh_disguise_label()
+        self.save_current_settings()
+
+    def preview_cover(self):
+        self.show_alert(0, is_test=True)
+
+    def refresh_disguise_label(self):
+        if not hasattr(self, "disguise_label"):
+            return
+        if self.disguise_image and not QPixmap(self.disguise_image).isNull():
+            text = f"当前：{Path(self.disguise_image).name}"
+        elif self.disguise_image:
+            text = "原来选的图片找不到了，暂用内置的高数讲义"
+        else:
+            text = "当前：内置的「高等数学讲义」页面；可换成你自己的截图"
+        if self.cover_mode != "disguise":
+            text += "（遮挡方式选「伪装画面」后生效）"
+        self.disguise_label.setText(text)
+
+    def on_near_changed(self, *_):
+        self.near_face_ratio = float(self.near_combo.currentData())
+        if self.worker is not None:
+            self.worker.set_min_face_ratio(self.near_face_ratio)
+        self.save_current_settings()
+
+    def on_hide_mirroring_toggled(self):
+        self.hide_mirroring = self.hide_mirroring_toggle.isChecked()
+        self.save_current_settings()
+
+    def on_hotkey_changed(self, *_):
+        self.hotkey_name = self.hotkey_combo.currentData()
+        self.apply_hotkey()
+        self.save_current_settings()
+
+    def apply_hotkey(self):
+        label_text = macos.HOTKEYS[self.hotkey_name][0]
+        if self.hotkey is None:
+            message = "仅在 macOS 上可用" if sys.platform != "darwin" else ""
+            if _native_mac():
+                message = "快捷键组件加载失败"
+        else:
+            message = self.hotkey.set(self.hotkey_name)
+        if not hasattr(self, "hotkey_status"):
+            return
+        if message:
+            self.hotkey_status.setText(message)
+        elif self.hotkey_name == "off":
+            self.hotkey_status.setText("已关闭")
+        else:
+            self.hotkey_status.setText(f"在任何程序里按 {label_text} 立刻遮挡，再按一次（或任意键）恢复；不监测时也能用")
+
+    def on_mute_toggled(self):
+        self.mute_on_blackout = self.mute_toggle.isChecked()
+        if not self.mute_on_blackout and self.system_mute is not None:
+            self.system_mute.unmute()
+        self.save_current_settings()
 
     def on_autoclose_toggled(self):
         self.auto_close_owner = self.autoclose_toggle.isChecked()
@@ -1803,10 +2681,11 @@ class MainWindow(QMainWindow):
                 return
         self.enrolling = True
         self.enroll_samples = []
+        self.enroll_buckets = {key: [] for key, _, _ in ENROLL_PLAN}
         self.worker.set_enrolling(True)
-        self.enroll_status.setText("正在录入本人面孔…请正对摄像头，缓慢转动头部。")
+        self.enroll_status.setText(self.enroll_progress_text())
         self.enroll_button.setEnabled(False)
-        self.enroll_timer.start(15000)
+        self.enroll_timer.start(ENROLL_SECONDS * 1000)
 
     def finish_enroll(self):
         if not self.enrolling:
@@ -1815,15 +2694,23 @@ class MainWindow(QMainWindow):
         self.enroll_timer.stop()
         if self.worker is not None:
             self.worker.set_enrolling(False)
-        if len(self.enroll_samples) >= 3:
+        buckets = getattr(self, "enroll_buckets", {}) or {}
+        front = len(buckets.get("front", []))
+        sides = sum(len(buckets.get(key, [])) for key in ("left", "right"))
+        if front >= ENROLL_MIN_FRONT:
             self.owner_features = self.enroll_samples[-ENROLL_TARGET:]
             storage.save_owner(self.owner_features)
             if self.worker is not None:
                 self.worker.set_guard(self.guard_enabled, self.owner_features, OWNER_MATCH_THRESHOLD)
-            self.enroll_status.setText(f"本人面孔已录入（{len(self.owner_features)} 张特征）。")
+            text = f"本人面孔已录入（{len(self.owner_features)} 张特征，其中侧脸 {sides} 张）。"
+            missing = [name for key, name, count in ENROLL_PLAN[1:] if len(buckets.get(key, [])) < count]
+            if missing:
+                text += f"{'、'.join(missing)}的侧脸没录够，侧着时可能显示黄框（看不清，不会当成陌生人），可以重新录入补上。"
+            self.enroll_status.setText(text)
         else:
             self.enroll_status.setText("录入失败：未能稳定检测到正脸，请在光线良好处重试。")
         self.enroll_samples = []
+        self.enroll_buckets = {key: [] for key, _, _ in ENROLL_PLAN}
         self.enroll_button.setEnabled(True)
         self.refresh_security_ui()
 
@@ -1873,9 +2760,12 @@ class MainWindow(QMainWindow):
                 parts.append("录音不可用" if audio.error else "录音")
             self.rec_label.setText(f"● 正在无感录像（{'·'.join(parts)}）")
             self.rec_label.setToolTip(audio.error if audio is not None and audio.error else "")
+            self.rec_label.show()
         else:
             self.rec_label.setText("")
             self.rec_label.setToolTip("")
+            self.rec_label.hide()
+        self.sync_mini()
 
     def refresh_status_text(self):
         if not self.active:
@@ -1918,6 +2808,14 @@ class MainWindow(QMainWindow):
             self.merge_toggle.setChecked(self.auto_merge)
             self.refresh_merge_status()
             self.autoclose_toggle.setChecked(self.auto_close_owner)
+            self.mute_toggle.setChecked(self.mute_on_blackout)
+            self.hide_mirroring_toggle.setChecked(self.hide_mirroring)
+            self.cover_combo.setCurrentIndex(max(0, self.cover_combo.findData(self.cover_mode)))
+            near = min(range(self.near_combo.count()),
+                       key=lambda i: abs(self.near_combo.itemData(i) - self.near_face_ratio))
+            self.near_combo.setCurrentIndex(near)
+            self.hotkey_combo.setCurrentIndex(max(0, self.hotkey_combo.findData(self.hotkey_name)))
+            self.refresh_disguise_label()
             self.manual_rec_toggle.setChecked(self.manual_recording)
         if hasattr(self, "pw_button"):
             if self.has_password():
@@ -1940,6 +2838,8 @@ class MainWindow(QMainWindow):
         self.wait_io()
         self.save_current_settings()
         self.dismiss_alert(mark_incident=False)
+        if self.mini is not None:
+            self.mini.hide()
         if self.tray:
             self.tray.hide()
         event.accept()
@@ -1968,8 +2868,9 @@ def main(argv=None):
     app.setApplicationDisplayName("隐私卫士")
     app.setStyle("Fusion")
     set_theme(storage.load_settings().get("theme", DEFAULT_THEME))
+    set_accent(str(storage.load_settings().get("accent_color", "") or ""))
     app.setStyleSheet(style_sheet())
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    app.setFont(QFont(UI_FONT, 10))
     window = MainWindow()
     window.show()
     if args.smoke_test:

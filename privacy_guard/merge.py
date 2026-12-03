@@ -12,8 +12,8 @@ tracks of a session stop together.
 
 The merged file is written to a temporary name, then checked (decodable,
 expected frame count, audio track present when audio was merged). Only after
-that are the source files moved to the Recycle Bin -- and only on a local
-fixed drive, where the Recycle Bin really exists; elsewhere they are kept.
+that are the source files moved to the Recycle Bin / macOS Trash -- and only
+on a local drive, where it really exists; elsewhere they are kept.
 """
 
 from __future__ import annotations
@@ -32,7 +32,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .mfwriter import AAC_SAMPLE_RATES, MFError, MFVideoWriter
+if sys.platform == "darwin":
+    # macOS: H.264 via OpenCV + AAC muxed with AVFoundation (both built in).
+    from .macos import AAC_SAMPLE_RATES, AVVideoWriter as MFVideoWriter, WriterError as MFError
+else:
+    from .mfwriter import AAC_SAMPLE_RATES, MFError, MFVideoWriter
 from .recording import TIMELINE_NAME
 
 MERGED_NAME = "合成.mp4"
@@ -255,6 +259,10 @@ def _verify(path: Path, expected_frames: int, want_audio: bool) -> str:
 
 # ---- Recycle Bin ------------------------------------------------------------
 def _drive_has_recycle_bin(path: Path) -> bool:
+    if sys.platform == "darwin":
+        from .macos import has_trash
+
+        return has_trash(path)
     if sys.platform != "win32":
         return False
     import ctypes
@@ -273,6 +281,10 @@ def send_to_recycle_bin(paths: list[Path]) -> bool:
         return True
     if not all(_drive_has_recycle_bin(p) for p in paths):
         return False
+    if sys.platform == "darwin":
+        from .macos import move_to_trash
+
+        return move_to_trash(paths)
     import ctypes
     from ctypes import wintypes
 
@@ -314,7 +326,7 @@ def _unique(path: Path) -> Path:
 
 
 def _video_only_writer(path: Path, size: tuple[int, int], fps: float):
-    """OpenCV fallback (no audio) when Media Foundation is unavailable."""
+    """OpenCV fallback (no audio) when the system H.264/AAC writer is unavailable."""
 
     class _Writer:
         def __init__(self):

@@ -6,14 +6,16 @@ carries a burned-in ``YYYY-MM-DD HH:MM:SS`` stamp so clips can be trusted as
 evidence. Nothing here draws on the live desktop, so recording stays
 unobtrusive ("无感录像").
 
-Screen capture uses the Windows GDI and microphone capture the Windows winmm
-``waveIn`` API, both through ``ctypes`` with no extra dependency. ``grab_fn``
-and ``source_factory`` can be injected for other platforms or tests.
+Screen capture and the microphone use the system APIs of the platform: the
+Windows GDI / winmm ``waveIn`` through ``ctypes``, or on macOS ScreenCaptureKit /
+PortAudio (see :mod:`privacy_guard.macos`). ``grab_fn`` and ``source_factory``
+can be injected for tests.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from datetime import datetime
@@ -261,6 +263,15 @@ def grab_screen_gdi() -> np.ndarray:
     return image[:, :, :3].copy()
 
 
+def grab_screen() -> np.ndarray:
+    """Capture every screen as one BGR image with this platform's system API."""
+    if sys.platform == "darwin":
+        from .macos import grab_screen as grab_mac
+
+        return grab_mac()
+    return grab_screen_gdi()
+
+
 # Screen video is scaled to at most this width (Full HD); snapshots keep the
 # native resolution so evidence stays readable.
 SCREEN_VIDEO_MAX_WIDTH = 1920
@@ -284,7 +295,7 @@ class ScreenRecorder:
     ) -> None:
         self.path = Path(path)
         self.fps = float(fps) if fps and fps > 0 else 8.0
-        self.grab_fn = grab_fn or grab_screen_gdi
+        self.grab_fn = grab_fn or grab_screen
         self.label = label
         self.max_width = max_width
         self._stop = threading.Event()
@@ -471,6 +482,14 @@ class WinMMAudioSource:
         return b"".join(tail)
 
 
+def default_audio_source():
+    if sys.platform == "darwin":
+        from .macos import MacAudioSource
+
+        return MacAudioSource
+    return WinMMAudioSource
+
+
 class AudioRecorder:
     """Record the microphone to a 16-bit PCM WAV file on a background thread.
 
@@ -484,7 +503,7 @@ class AudioRecorder:
         self.path = Path(path)
         self.sample_rate = int(sample_rate)
         self.channels = int(channels)
-        self.source_factory = source_factory or WinMMAudioSource
+        self.source_factory = source_factory or default_audio_source()
         self.error = ""
         self.bytes_written = 0
         self._stop = threading.Event()

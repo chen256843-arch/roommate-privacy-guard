@@ -22,12 +22,40 @@ from .recording import VideoSink, save_image
 
 # OpenCV's recommended cosine threshold for "same identity" with SFace.
 OWNER_MATCH_THRESHOLD = 0.363
+# Side faces: SFace is trained on faces seen from the front and scores a turned
+# head of the owner low, so a low score on a turned face means "can't tell",
+# never "stranger". ``face_yaw`` measures the turn from YuNet's landmarks: how
+# far the nose sits off the middle of the eyes, in half eye-distances. About 0
+# facing the camera, ~0.4 at 30°, ~0.65 at 45°, 1 or more near full profile.
+SIDE_FACE_YAW = 0.45
+# A front face scoring between this and OWNER_MATCH_THRESHOLD (odd light, a hand
+# on the chin) is also "can't tell"; different people score well below it.
+STRANGER_BELOW = 0.30
+# A face that could not be judged keeps the last sure answer (owner / stranger)
+# for the face at the same spot, as long as that face was seen this recently.
+TRACK_MEMORY_SECONDS = 2.0
 # Owner recognition (SFace, ~30-50 ms per face) runs at most this often; frames
 # in between reuse the last result. ~3 checks per second is far faster than
 # the 1.5-2 s triggers that act on it.
 IDENTIFY_INTERVAL_SECONDS = 0.33
 # Camera clips are written at this rate; slow frames are padded to real time.
 CAMERA_VIDEO_FPS = 10.0
+# Sampling: 10 fps while something is going on (two or more faces, a cover
+# up, recording, enrolling), 5 fps when the scene is quiet. Halves the work
+# while you watch alone; a second face is still seen within 0.2 s.
+ACTIVE_SAMPLE_SECONDS = 0.1
+IDLE_SAMPLE_SECONDS = 0.2
+STAY_ACTIVE_SECONDS = 3.0  # keep 10 fps this long after the last busy frame
+# One OpenCV thread: at 640x480 YuNet takes ~10 ms single-threaded, and the
+# default thread pool burns ~65% more CPU for the same work.
+DNN_THREADS = 1
+
+
+class CameraLostError(RuntimeError):
+    """The camera could not be opened or stopped delivering frames.
+
+    Usually temporary (the Mac just woke up, another app briefly held the
+    camera), so the window retries on its own instead of giving up."""
 
 
 class FaceCounter:
@@ -110,6 +138,47 @@ class FaceRecognizer:
         return best
 
 
+def face_yaw(face_row) -> float | None:
+    """Head turn from a YuNet row; negative = nose towards the image's left.
+
+    ``None`` when the row has no landmarks. When the eyes nearly overlap
+    (full profile) the value is ±2.
+    """
+    row = np.asarray(face_row, dtype=np.float32).reshape(-1)
+    if row.size < 14:
+        return None
+    width = float(row[2])
+    right_eye_x, left_eye_x, nose_x = float(row[4]), float(row[6]), float(row[8])
+    if width <= 0 or not (right_eye_x or left_eye_x or nose_x):
+        return None
+    middle = (right_eye_x + left_eye_x) / 2.0
+    half = abs(left_eye_x - right_eye_x) / 2.0
+    if half < 0.06 * width:
+        return 2.0 if nose_x >= middle else -2.0
+    return (nose_x - middle) / half
+
+
+# "Only count nearby faces": a face counts when its box is at least this share
+# of the frame width. With a laptop camera (~70° wide) a 15 cm face is about
+# 0.15 / (1.4 * distance_m) of the width: ~0.10 at 1 m, ~0.05 at 2 m.
+NEAR_FACE_PRESETS = (
+    ("不限距离", 0.0),
+    ("3 米以内", 0.036),
+    ("2 米以内", 0.054),
+    ("1 米以内（走到身后）", 0.10),
+)
+
+
+def split_by_distance(faces: np.ndarray, frame_width: int, min_ratio: float):
+    """Return (near, far) faces; with ``min_ratio`` 0 every face is near."""
+    if faces is None or len(faces) == 0 or not min_ratio or frame_width <= 0:
+        empty = np.empty((0, 15), dtype=np.float32)
+        return (faces if faces is not None else empty), empty
+    widths = np.asarray(faces, dtype=np.float32)[:, 2] / float(frame_width)
+    keep = widths >= float(min_ratio)
+    return faces[keep], faces[~keep]
+
+
 def largest_face_index(faces: np.ndarray) -> int:
     """Index of the face with the biggest box; ``-1`` when there are none."""
     if faces is None or len(faces) == 0:
@@ -139,7 +208,7 @@ def _canvas(frame: np.ndarray) -> tuple[np.ndarray, int, int]:
 
 
 def _preview_image(
-    frame: np.ndarray, faces: np.ndarray, box_colors=None
+    frame: np.ndarray, faces: np.ndarray, box_colors=None, far_faces=None
 ) -> QImage:
     """Draw boxes in the detector's coordinates and letterbox into a QImage.
 
@@ -148,6 +217,12 @@ def _preview_image(
     """
     annotated = frame.copy()
     height, width = annotated.shape[:2]
+    for face in (far_faces if far_faces is not None else ()):
+        x, y, w, h = [int(round(float(v))) for v in face[:4]]
+        cv2.rectangle(annotated, (max(0, x), max(0, y)),
+                      (min(width - 1, x + w), min(height - 1, y + h)), (150, 150, 150), 1)
+        cv2.putText(annotated, "far", (max(0, x), max(12, y - 5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1, cv2.LINE_AA)
     for index, face in enumerate(faces):
         x, y, box_width, box_height = [float(value) for value in face[:4]]
         left = max(0, min(width - 1, round(x)))
@@ -198,7 +273,7 @@ class CameraWorker(QThread):
 
     frame_ready = Signal(object, int, float)
     analysis = Signal(bool, bool, float)  # owner_present, stranger_alone, timestamp
-    owner_sample = Signal(object)  # 128-D embedding of the largest enrolled face
+    owner_sample = Signal(object)  # (128-D embedding, yaw) of the largest face while enrolling
     snapshot_saved = Signal(str, bool)  # path, success
     owner_verified = Signal(bool)  # result of a one-shot live owner face check
     failed = Signal(str)
@@ -207,6 +282,8 @@ class CameraWorker(QThread):
     # Owner/guest preview box colors (BGR).
     _OWNER_COLOR = (120, 222, 94)
     _GUEST_COLOR = (70, 110, 240)
+    _UNSURE_COLOR = (40, 190, 245)  # amber: side face / can't tell, not a stranger
+    _COLORS = {"owner": _OWNER_COLOR, "stranger": _GUEST_COLOR, "unsure": _UNSURE_COLOR}
 
     def __init__(
         self,
@@ -230,11 +307,17 @@ class CameraWorker(QThread):
         self._snapshot: tuple[Path, str] | None = None
         self._verify_requested = False
         self._identify = False  # recognize faces while a blackout is shown
+        self._min_face_ratio = 0.0  # ignore faces narrower than this share of the frame
+        self._preview = True  # build preview images (off while nobody can see them)
+        self.recoverable = False  # last failure was CameraLostError (worth retrying)
+        self._busy_until = 0.0  # stay at the active frame rate until this time
         self.identify_interval = IDENTIFY_INTERVAL_SECONDS
         # Last recognition: (time, face centers, owner_present, stranger_alone,
         # box colors). Cleared whenever the owner template changes.
         self._identity_cache = None
         self._identity_gen = 0  # bumped on template change; drops stale results
+        # Recent sure answers per face: (center_x, center_y, width, time, label).
+        self._tracks: list[tuple] = []
 
     # ---- GUI-thread controls (thread-safe) --------------------------------
     def set_guard(self, enabled: bool, owner_features=None, threshold=None) -> None:
@@ -246,6 +329,7 @@ class CameraWorker(QThread):
                 self._match_threshold = float(threshold)
             self._identity_cache = None
             self._identity_gen += 1
+            self._tracks = []
 
     def set_enrolling(self, enrolling: bool) -> None:
         with self._lock:
@@ -260,6 +344,26 @@ class CameraWorker(QThread):
         """Save the next clean camera frame (no boxes) to ``path``."""
         with self._lock:
             self._snapshot = (Path(path), label)
+
+    def set_min_face_ratio(self, ratio: float) -> None:
+        """Only count faces at least ``ratio`` of the frame width (0 = all)."""
+        with self._lock:
+            self._min_face_ratio = max(0.0, float(ratio or 0.0))
+            self._identity_cache = None
+
+    def set_preview(self, on: bool) -> None:
+        """Skip drawing preview frames while the window is not on screen."""
+        with self._lock:
+            self._preview = bool(on)
+
+    def sample_interval(self, face_total: int, now: float) -> float:
+        """Seconds until the next camera sample (see ACTIVE/IDLE_SAMPLE_SECONDS)."""
+        with self._lock:
+            busy = (self._rec_on or self._enrolling or self._identify
+                    or self._verify_requested)
+        if busy or face_total >= 2:
+            self._busy_until = now + STAY_ACTIVE_SECONDS
+        return ACTIVE_SAMPLE_SECONDS if now < self._busy_until else IDLE_SAMPLE_SECONDS
 
     def set_identify(self, on: bool) -> None:
         """Keep owner recognition running (e.g. to auto-close a blackout)."""
@@ -288,9 +392,19 @@ class CameraWorker(QThread):
             self.snapshot_saved.emit(str(path), True)
 
     def _open_camera(self) -> cv2.VideoCapture | None:
+        if platform.system() == "Darwin" and not self.isInterruptionRequested():
+            from .macos import ensure_media_access
+
+            if not ensure_media_access("camera"):
+                raise RuntimeError(
+                    "没有摄像头权限。请在「系统设置 → 隐私与安全性 → 摄像头」中允许隐私卫士，"
+                    "然后重新开始监测。"
+                )
         backends = (
             (cv2.CAP_DSHOW, cv2.CAP_MSMF)
             if platform.system() == "Windows"
+            else (cv2.CAP_AVFOUNDATION, cv2.CAP_ANY)
+            if platform.system() == "Darwin"
             else (cv2.CAP_ANY,)
         )
         for backend in backends:
@@ -304,9 +418,11 @@ class CameraWorker(QThread):
                 pass
             capture.release()
         if not self.isInterruptionRequested():
-            raise RuntimeError(
-                "无法打开摄像头。请检查摄像头编号、Windows 摄像头权限，"
-                "并关闭正在占用摄像头的应用。"
+            raise CameraLostError(
+                "无法打开摄像头。请检查摄像头编号、"
+                + ("「系统设置 → 隐私与安全性 → 摄像头」里是否允许隐私卫士，"
+                   if platform.system() == "Darwin" else "Windows 摄像头权限，")
+                + "并关闭正在占用摄像头的应用。"
             )
         return None
 
@@ -325,38 +441,80 @@ class CameraWorker(QThread):
         except Exception:
             return None
 
-    def _analyze(self, recognizer, frame, faces):
-        """Return (owner_present, stranger_alone, box_colors, largest_feature)."""
+    def _analyze(self, recognizer, frame, faces, now=None, strict=False):
+        """Return (owner_present, stranger_alone, box_colors, enroll_sample).
+
+        Each face is "owner", "stranger" or "unsure" (turned head, borderline
+        score, no embedding). Only a sure stranger alone counts as
+        ``stranger_alone``. An unsure face takes the last sure answer of the
+        face at the same spot (turning your head keeps you the owner), except
+        when ``strict`` (identity checks that replace a password). While
+        enrolling, ``enroll_sample`` is ``(feature, yaw)`` of the largest face.
+        """
         with self._lock:
             owner_features = list(self._owner_features)
             threshold = self._match_threshold
             enrolling = self._enrolling
         box_colors = [None] * len(faces)
         largest = largest_face_index(faces)
-        largest_feature = None
+        enroll_sample = None
         if recognizer is None:
             return None, False, box_colors, None
-        owner_present = False
-        matched = [False] * len(faces)
+        labels = [None] * len(faces)
         if owner_features:
             for index, face in enumerate(faces):
                 try:
                     feature = recognizer.feature(frame, face)
                 except Exception:
+                    labels[index] = "unsure"
                     continue
-                if recognizer.best_match(feature, owner_features) >= threshold:
-                    matched[index] = True
-                    owner_present = True
-                box_colors[index] = (
-                    self._OWNER_COLOR if matched[index] else self._GUEST_COLOR
-                )
+                score = recognizer.best_match(feature, owner_features)
+                if score >= threshold:
+                    labels[index] = "owner"
+                    continue
+                yaw = face_yaw(face)
+                turned = yaw is not None and abs(yaw) > SIDE_FACE_YAW
+                borderline = score >= min(STRANGER_BELOW, threshold)
+                labels[index] = "unsure" if turned or borderline else "stranger"
+            if not strict:
+                labels = self._follow_tracks(faces, labels,
+                                             time.monotonic() if now is None else now)
+            box_colors = [self._COLORS.get(label) for label in labels]
         if enrolling and largest >= 0:
             try:
-                largest_feature = recognizer.feature(frame, faces[largest])
+                enroll_sample = (recognizer.feature(frame, faces[largest]),
+                                 face_yaw(faces[largest]))
             except Exception:
-                largest_feature = None
-        stranger_alone = len(faces) == 1 and not owner_present and bool(owner_features)
-        return owner_present, stranger_alone, box_colors, largest_feature
+                enroll_sample = None
+        owner_present = "owner" in labels
+        stranger_alone = (len(faces) == 1 and labels[0] == "stranger"
+                          and bool(owner_features))
+        return owner_present, stranger_alone, box_colors, enroll_sample
+
+    def _follow_tracks(self, faces, labels, now: float) -> list:
+        """Give unsure faces the last sure label of the face at the same spot."""
+        tracks = [t for t in self._tracks if now - t[3] <= TRACK_MEMORY_SECONDS]
+        used = set()
+        kept = []
+        labels = list(labels)
+        for index, face in enumerate(faces):
+            x, y, width, height = (float(v) for v in face[:4])
+            cx, cy = x + width / 2.0, y + height / 2.0
+            best, best_distance = None, float("inf")
+            for number, (tx, ty, tw, _, _) in enumerate(tracks):
+                distance = float(np.hypot(cx - tx, cy - ty))
+                if number not in used and distance < 0.6 * max(width, tw) and distance < best_distance:
+                    best, best_distance = number, distance
+            if best is not None:
+                used.add(best)
+                if labels[index] == "unsure":
+                    labels[index] = tracks[best][4]
+            if labels[index] in ("owner", "stranger"):
+                kept.append((cx, cy, width, now, labels[index]))
+        # A face missed for a moment (YuNet can drop a full profile) is kept.
+        kept.extend(t for number, t in enumerate(tracks) if number not in used)
+        self._tracks = kept
+        return labels
 
     @staticmethod
     def _face_centers(faces) -> np.ndarray:
@@ -365,7 +523,7 @@ class CameraWorker(QThread):
         boxes = np.asarray(faces, dtype=np.float32)[:, :4]
         return boxes[:, :2] + boxes[:, 2:4] / 2.0
 
-    def _recognize(self, recognizer, frame, faces, now: float, fresh: bool):
+    def _recognize(self, recognizer, frame, faces, now: float, fresh: bool, strict: bool = False):
         """Throttled :meth:`_analyze`: reuse the last result between checks.
 
         A fresh recognition runs when ``fresh`` is requested (verification,
@@ -392,7 +550,8 @@ class CameraWorker(QThread):
                     nearest = int(np.argmin(((old_centers - center) ** 2).sum(axis=1)))
                     colors[index] = old_colors[nearest]
             return owner_present, stranger_alone, colors, None, False
-        owner_present, stranger_alone, colors, sample = self._analyze(recognizer, frame, faces)
+        owner_present, stranger_alone, colors, sample = self._analyze(
+            recognizer, frame, faces, now, strict)
         with self._lock:
             if generation == self._identity_gen:  # template unchanged meanwhile
                 self._identity_cache = (
@@ -422,6 +581,10 @@ class CameraWorker(QThread):
         try:
             if self.isInterruptionRequested():
                 return
+            try:
+                cv2.setNumThreads(DNN_THREADS)
+            except cv2.error:
+                pass
             counter = FaceCounter(self.model_path, self.confidence)
             # The SFace model (~38 MB) is loaded lazily, only once guard mode,
             # enrollment or a verification first needs it, so pure multi-person
@@ -453,19 +616,24 @@ class CameraWorker(QThread):
                     break
                 ok, frame = capture.read()
                 sampled_at = time.monotonic()
-                next_sample = sampled_at + 0.1
+                next_sample = sampled_at + ACTIVE_SAMPLE_SECONDS
                 if self.isInterruptionRequested():
                     break
                 if not ok or frame is None or frame.size == 0:
                     failed_reads += 1
                     if failed_reads >= 5:
-                        raise RuntimeError(
+                        raise CameraLostError(
                             "摄像头连续读取失败。请重新连接摄像头，并检查是否被其他应用占用。"
                         )
                     continue
                 failed_reads = 0
                 mirrored = _fit_frame(cv2.flip(frame, 1))
-                faces = counter.detect(mirrored)
+                with self._lock:
+                    min_ratio = self._min_face_ratio
+                faces, far_faces = split_by_distance(
+                    counter.detect(mirrored), mirrored.shape[1], min_ratio)
+                next_sample = sampled_at + self.sample_interval(
+                    len(faces) + len(far_faces), sampled_at)
                 if self.isInterruptionRequested():
                     break
 
@@ -478,6 +646,7 @@ class CameraWorker(QThread):
                     )
                     if not need_analysis:
                         self._identity_cache = None
+                        self._tracks = []
                 if need_analysis and not recognizer_tried:
                     recognizer = self._load_recognizer()
                     recognizer_tried = True
@@ -487,7 +656,7 @@ class CameraWorker(QThread):
                     # every frame so the hold triggers never see a frame gap.
                     owner_present, stranger_alone, box_colors, sample, _ = self._recognize(
                         recognizer, mirrored, faces, sampled_at,
-                        fresh=verify or enrolling,
+                        fresh=verify or enrolling, strict=verify,
                     )
                     if sample is not None:
                         self.owner_sample.emit(sample)
@@ -505,9 +674,13 @@ class CameraWorker(QThread):
                 # a new recording is taken from the frame before writing starts.
                 self._take_pending_snapshot(mirrored)
                 sink = self._record_frame(sink, mirrored, sampled_at)
-                preview = _preview_image(mirrored, faces, box_colors)
+                with self._lock:
+                    want_preview = self._preview
+                preview = (_preview_image(mirrored, faces, box_colors, far_faces)
+                           if want_preview else None)
                 self.frame_ready.emit(preview, len(faces), sampled_at)
         except Exception as exc:
+            self.recoverable = isinstance(exc, CameraLostError)
             if not self.isInterruptionRequested():
                 detail = str(exc).strip() or type(exc).__name__
                 self.failed.emit(f"摄像头检测未能继续：{detail}")
