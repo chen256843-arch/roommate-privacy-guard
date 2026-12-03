@@ -10,8 +10,9 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from PySide6.QtCore import QObject, QRect, Qt, Signal
-from PySide6.QtGui import QImage
+import shiboken6
+from PySide6.QtCore import QEvent, QObject, QPointF, QRect, Qt, Signal
+from PySide6.QtGui import QImage, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
@@ -50,6 +51,16 @@ class FakeCameraWorker(QObject):
 
     def set_identify(self, on):
         self.identify = bool(on)
+
+    min_face_ratio = 0.0
+
+    def set_min_face_ratio(self, ratio):
+        self.min_face_ratio = float(ratio)
+
+    preview = None
+
+    def set_preview(self, on):
+        self.preview = bool(on)
 
     def start(self):
         self.started = True
@@ -244,6 +255,8 @@ class MainWindowIntegrationTests(unittest.TestCase):
             worker.finished.emit()
         self.window.dismiss_alert(mark_incident=False)
         self.window.close()
+        if self.window.mini is not None:
+            self.window.mini.deleteLater()
         self.window.deleteLater()
         self.qt_app.processEvents()
 
@@ -289,6 +302,339 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.assertIn("注意隐私", self.overlay_text())
         self.assertNotIn("2", self.overlay_text())  # no count leaked
         self.assertTrue(self.window.policy.alert_visible)
+
+    # ---- macOS: mute while blacked out -----------------------------------
+    class FakeMute:
+        def __init__(self):
+            self.calls = []
+
+        def mute(self, background=True):
+            self.calls.append("mute")
+
+        def unmute(self, background=True):
+            self.calls.append("unmute")
+
+    def test_offscreen_tests_never_touch_real_system_sound(self):
+        self.assertIsNone(self.window.system_mute)
+
+    def test_blackout_mutes_and_key_restores_sound(self):
+        fake = self.FakeMute()
+        self.window.system_mute = fake
+        self.window.mute_on_blackout = True
+        self.start()
+        self.trigger()
+        self.assertEqual(fake.calls, ["mute"])
+        self.press(Qt.Key.Key_Escape)
+        self.assertFalse(self.window.overlays)
+        self.assertEqual(fake.calls, ["mute", "unmute"])
+
+    def test_mute_switch_off_keeps_sound_and_is_saved(self):
+        fake = self.FakeMute()
+        self.window.system_mute = fake
+        self.window.mute_toggle.setChecked(False)
+        self.window.on_mute_toggled()
+        self.assertFalse(storage_module.load_settings()["mute_on_blackout"])
+        self.start()
+        self.trigger()
+        self.assertNotIn("mute", fake.calls)
+        fresh = app_module.MainWindow()
+        try:
+            self.assertFalse(fresh.mute_toggle.isChecked())
+        finally:
+            fresh.close()
+            fresh.deleteLater()
+
+    def test_main_page_is_mostly_preview_with_live_chips(self):
+        pill = self.window.status_label.pill
+        self.assertEqual(pill.property("tone"), "idle")
+        self.start()
+        self.assertEqual(pill.property("tone"), "ok")
+        self.assertFalse(self.window.rec_label.isVisibleTo(self.window))  # no empty red chip
+        self.assertIs(self.window.count_label.parent().parent(), self.window.camera_view)
+        self.trigger()
+        self.assertEqual(self.window.count_label.text(), "2")
+        self.assertEqual(self.window.alerts_label.text(), "1")
+
+    def test_preview_is_only_drawn_while_someone_can_see_it(self):
+        worker = self.start()
+        self.window.show()
+        self.frame(0, 0.0)
+        self.assertTrue(worker.preview)
+        self.window.navigate(1)  # settings page: preview hidden
+        self.frame(0, 0.2)
+        self.assertFalse(worker.preview)
+        self.window.navigate(0)
+        self.window.toggle_cover()  # covered: nobody sees the preview
+        self.frame(0, 0.4)
+        self.assertFalse(worker.preview)
+        self.window.toggle_cover()
+        self.window.hide()  # collapsed to the menu bar
+        self.frame(1, 0.6)
+        self.assertFalse(worker.preview)
+        with patch("privacy_guard.app.time.monotonic", return_value=0.8):
+            worker.frame_ready.emit(None, 2, 0.8)  # a frame without picture still counts
+        self.assertEqual(self.window.count_label.text(), "2")
+
+    # ---- mini mode ---------------------------------------------------------
+    def test_mini_mode_swaps_windows_and_mirrors_live_status(self):
+        worker = self.start()
+        self.window.mini_button.click()
+        mini = self.window.mini
+        self.assertTrue(mini.isVisible())
+        self.assertFalse(self.window.isVisible())
+        self.frame(1, 0.0)
+        self.assertTrue(worker.preview)  # the small preview is on screen
+        self.assertIsNotNone(mini.view.source)
+        self.assertEqual(mini.count.text(), "人脸 1")
+        self.assertEqual(mini.status.text(), "监测中")
+        self.assertFalse(mini.rec.isVisible())
+        self.trigger(1.0)
+        self.assertEqual(mini.status.text(), "多人提醒")
+        self.assertEqual(mini.status.pill.property("tone"), "alert")
+        self.assertTrue(mini.rec.isVisible())  # two people -> silent recording
+        self.frame(2, 2.0)
+        self.assertFalse(worker.preview)  # the cover hides it
+        self.window.dismiss_alert()
+        self.window.exit_mini_mode()
+        self.assertTrue(self.window.isVisible())
+        self.assertFalse(mini.isVisible())
+        self.assertEqual(len(storage_module.load_settings()["mini_geometry"]), 4)
+
+    def test_mini_mode_status_bar_only_skips_the_preview(self):
+        worker = self.start()
+        self.window.enter_mini_mode()
+        mini = self.window.mini
+        full = mini.height()
+        mini.fold_button.click()
+        self.assertFalse(mini.preview_on)
+        self.assertLess(mini.height(), full / 2)
+        self.assertEqual(mini.fold_button.text(), "显示画面")
+        self.frame(0, 0.0)
+        self.assertFalse(worker.preview)
+        self.assertEqual(mini.count.text(), "人脸 0")  # numbers still update
+        mini.fold_button.click()
+        self.assertEqual(mini.height(), full)
+        self.frame(0, 0.2)
+        self.assertTrue(worker.preview)
+        mini.fold_button.click()
+        self.window.exit_mini_mode()
+        self.assertFalse(storage_module.load_settings()["mini_preview"])
+
+    def test_mini_window_returns_to_its_spot_but_never_off_screen(self):
+        area = QApplication.primaryScreen().availableGeometry()
+        self.window.settings["mini_geometry"] = [area.left() + 40, area.top() + 50, 360, 250]
+        self.window.enter_mini_mode()
+        mini = self.window.mini
+        self.assertEqual((mini.x(), mini.y(), mini.width(), mini.height()),
+                         (area.left() + 40, area.top() + 50, 360, 250))
+        self.window.exit_mini_mode()
+        self.window.settings["mini_geometry"] = [area.right() + 5000, 9000, 360, 250]
+        self.window.enter_mini_mode()
+        self.assertTrue(area.contains(mini.geometry()))  # unplugged display: top-right corner
+        self.assertGreater(mini.x(), area.center().x())
+
+    def test_mini_mode_before_monitoring_and_back_from_the_menu_bar(self):
+        self.window.enter_mini_mode()
+        mini = self.window.mini
+        self.assertEqual(mini.status.text(), "待开启")
+        self.assertEqual(mini.view.text(), app_module.MiniWindow.IDLE)
+        self.window.restore()  # menu bar 「显示主窗口」
+        self.assertFalse(mini.isVisible())
+        self.assertTrue(self.window.isVisible())
+        self.window.enter_mini_mode()
+        mini.mouseDoubleClickEvent(QMouseEvent(
+            QEvent.Type.MouseButtonDblClick, QPointF(20, 20), QPointF(20, 20),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        self.assertTrue(self.window.isVisible())
+        self.assertFalse(mini.isVisible())
+
+    def test_mute_switch_defaults_on(self):
+        self.assertTrue(self.window.mute_on_blackout)
+        self.assertTrue(self.window.mute_toggle.isChecked())
+
+    # ---- disguise, shortcut, near faces, hiding iPhone Mirroring ---------
+    class FakeHider:
+        def __init__(self):
+            self.calls = []
+
+        def remember_front(self):
+            self.calls.append("front")
+
+        def hide(self):
+            self.calls.append("hide")
+
+        def restore(self):
+            self.calls.append("restore")
+
+    def test_disguise_cover_shows_a_page_and_no_giveaway_text(self):
+        self.window.cover_combo.setCurrentIndex(self.window.cover_combo.findData("disguise"))
+        self.window.on_cover_mode_changed()
+        self.start()
+        self.trigger()
+        overlay = self.window.overlays[0]
+        self.assertIsNotNone(overlay.disguise)
+        self.assertNotIn("注意隐私", self.overlay_text())
+        self.assertNotIn("Esc", self.overlay_text())
+        self.assertEqual(overlay.cursor().shape(), Qt.CursorShape.ArrowCursor)
+        self.press(Qt.Key.Key_Escape)  # keys behave exactly as on the black cover
+        self.assertEqual(self.window.arm.state, app_module.ArmState.DISARMED)
+        self.assertEqual(storage_module.load_settings()["cover_mode"], "disguise")
+
+    def test_black_cover_is_still_the_default(self):
+        self.assertEqual(self.window.cover_mode, "black")
+        self.window.preview_cover()
+        self.assertIsNone(self.window.overlays[0].disguise)
+        self.assertIn("注意隐私", self.overlay_text())
+
+    def test_custom_disguise_image_is_used_and_bad_file_is_rejected(self):
+        image = Path(self.tmp.name) / "学习截图.png"
+        pix = app_module.QPixmap(40, 30)
+        pix.fill(Qt.GlobalColor.red)
+        self.assertTrue(pix.save(str(image)))
+        with patch.object(app_module.QFileDialog, "getOpenFileName", return_value=(str(image), "")):
+            self.window.choose_disguise_image()
+        self.assertEqual(self.window.disguise_image, str(image))
+        self.assertEqual(self.window.cover_pixmap(800, 600).width(), 40)
+        self.assertIn("学习截图.png", self.window.disguise_label.text())
+        bad = Path(self.tmp.name) / "bad.png"
+        bad.write_bytes(b"not an image")
+        with patch.object(app_module.QFileDialog, "getOpenFileName", return_value=(str(bad), "")):
+            self.window.choose_disguise_image()
+        self.assertEqual(self.window.disguise_image, str(image))
+        self.window.use_builtin_disguise()
+        self.assertEqual(self.window.disguise_image, "")
+        self.assertEqual(self.window.cover_pixmap(800, 600).width(), 800)
+
+    def test_builtin_study_page_fills_the_requested_size(self):
+        pix = app_module.draw_study_page(1280, 832)
+        self.assertEqual((pix.width(), pix.height()), (1280, 832))
+        image = pix.toImage()
+        self.assertEqual(image.pixelColor(640, 400).name(), "#ffffff")  # the paper
+
+    def test_shortcut_toggles_cover_without_counting_or_disarming(self):
+        self.start()
+        self.window.toggle_cover()
+        self.assertTrue(self.window.overlays)
+        self.assertEqual(self.window.alert_count, 0)
+        self.window.toggle_cover()
+        self.assertFalse(self.window.overlays)
+        self.assertEqual(self.window.arm.state, app_module.ArmState.ARMED)
+
+    def test_modifier_keys_and_shortcut_chords_do_not_close_the_cover(self):
+        self.start()
+        self.trigger()
+        overlay = self.window.overlays[0]
+        for key in (Qt.Key.Key_Control, Qt.Key.Key_Meta, Qt.Key.Key_Shift, Qt.Key.Key_Alt):
+            QTest.keyClick(overlay, key)
+            self.assertTrue(self.window.overlays, key)
+        QTest.keyClick(overlay, Qt.Key.Key_B,
+                       Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
+        self.assertTrue(self.window.overlays)
+        self.press(Qt.Key.Key_Space)  # a real key still works
+        self.assertFalse(self.window.overlays)
+
+    def test_shortcut_works_when_not_monitoring(self):
+        self.assertIsNone(self.window.worker)
+        self.window.toggle_cover()
+        self.assertTrue(self.window.overlays)
+        self.press(Qt.Key.Key_Space)
+        self.assertFalse(self.window.overlays)
+
+    def test_shortcut_on_a_real_alert_counts_as_any_key(self):
+        self.window.rearm_seconds = 60.0
+        self.start()
+        self.trigger()
+        self.window.toggle_cover()
+        self.assertFalse(self.window.overlays)
+        self.assertEqual(self.window.arm.state, app_module.ArmState.SNOOZED)
+
+    def test_offscreen_never_registers_a_real_shortcut_or_hides_apps(self):
+        self.assertIsNone(self.window.hotkey)
+        self.assertIsNone(self.window.app_hider)
+        self.window.hotkey_combo.setCurrentIndex(self.window.hotkey_combo.findData("off"))
+        self.window.on_hotkey_changed()
+        self.assertEqual(storage_module.load_settings()["hotkey"], "off")
+
+    def test_cover_hides_mirroring_and_restores_focus(self):
+        hider = self.FakeHider()
+        self.window.app_hider = hider
+        self.start()
+        self.trigger()
+        self.assertEqual(hider.calls, ["front", "hide"])
+        self.press(Qt.Key.Key_Space)
+        self.assertEqual(hider.calls, ["front", "hide", "restore"])
+
+    def test_cover_lingers_while_mirroring_is_put_back(self):
+        hider = self.FakeHider()
+        hider.restore = lambda: hider.calls.append("restore") or True  # windows move
+        self.window.app_hider = hider
+        self.window.toggle_cover()
+        overlay = self.window.overlays[0]
+        self.window.toggle_cover()
+        self.assertFalse(self.window.overlays)  # state is uncovered at once
+        self.assertTrue(overlay.isVisible())  # but the switch happens behind it
+        self.assertEqual(hider.calls, ["front", "hide", "restore"])
+        QTest.keyClick(overlay, Qt.Key.Key_Escape)  # a lingering cover ignores keys
+        self.assertEqual(self.window.arm.state, app_module.ArmState.ARMED)
+        QTest.qWait(self.window.RESTORE_SETTLE_MS + 200)
+        self.assertFalse(shiboken6.isValid(overlay) and overlay.isVisible())
+
+    def test_nothing_moved_means_the_cover_goes_away_at_once(self):
+        self.window.app_hider = self.FakeHider()  # restore() reports nothing moved
+        self.window.toggle_cover()
+        overlay = self.window.overlays[0]
+        self.window.toggle_cover()
+        self.assertFalse(overlay.isVisible())
+
+    def test_real_alert_during_shortcut_cover_keeps_the_cover_and_counts(self):
+        hider = self.FakeHider()
+        self.window.app_hider = hider
+        self.window.rearm_seconds = 60.0
+        self.start()
+        self.window.toggle_cover()
+        overlay = self.window.overlays[0]
+        self.frame(2, 0.0)
+        self.frame(2, 0.8)
+        self.assertIs(self.window.overlays[0], overlay)  # no flash in between
+        self.assertEqual(self.window.alert_count, 1)
+        self.assertEqual(hider.calls, ["front", "hide"])
+        self.press(Qt.Key.Key_Space)
+        self.assertEqual(self.window.arm.state, app_module.ArmState.SNOOZED)
+
+    def test_hide_mirroring_off_still_refocuses_the_video(self):
+        hider = self.FakeHider()
+        self.window.app_hider = hider
+        self.window.hide_mirroring_toggle.setChecked(False)
+        self.window.on_hide_mirroring_toggled()
+        self.window.toggle_cover()
+        self.window.toggle_cover()
+        self.assertEqual(hider.calls, ["front", "restore"])
+        self.assertFalse(storage_module.load_settings()["hide_mirroring"])
+
+    def test_near_face_setting_reaches_worker_live_and_on_start(self):
+        combo = self.window.near_combo
+        combo.setCurrentIndex(combo.findData(0.10))
+        self.window.on_near_changed()
+        worker = self.start()
+        self.assertAlmostEqual(worker.min_face_ratio, 0.10)
+        combo.setCurrentIndex(combo.findData(0.0))
+        self.window.on_near_changed()
+        self.assertEqual(worker.min_face_ratio, 0.0)
+        self.assertEqual(storage_module.load_settings()["near_face_ratio"], 0.0)
+
+    def test_new_settings_survive_a_restart(self):
+        w = self.window
+        w.cover_combo.setCurrentIndex(w.cover_combo.findData("disguise")); w.on_cover_mode_changed()
+        w.near_combo.setCurrentIndex(w.near_combo.findData(0.054)); w.on_near_changed()
+        w.hotkey_combo.setCurrentIndex(w.hotkey_combo.findData("ctrl_opt_b")); w.on_hotkey_changed()
+        fresh = app_module.MainWindow()
+        try:
+            self.assertEqual(fresh.cover_combo.currentData(), "disguise")
+            self.assertAlmostEqual(fresh.near_combo.currentData(), 0.054)
+            self.assertEqual(fresh.hotkey_combo.currentData(), "ctrl_opt_b")
+        finally:
+            fresh.close()
+            fresh.deleteLater()
 
     def test_other_key_snoozes_and_auto_rearms_after_delay(self):
         self.window.rearm_seconds = 60.0
@@ -552,6 +898,37 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.window.owner_features), app_module.ENROLL_TARGET)
         self.assertTrue(storage_module.OWNER_FILE.is_file())
         self.assertTrue(self.window.guard_toggle.isEnabled())
+
+    def test_enrollment_asks_for_front_then_both_sides(self):
+        worker = self.start()
+        self.window.start_enroll()
+        self.assertIn("正对摄像头", self.window.enroll_status.text())
+        feature = lambda: np.random.rand(1, 128).astype(np.float32)
+        for _ in range(10):  # lots of front views: only 6 are kept
+            worker.owner_sample.emit((feature(), 0.05))
+        self.assertTrue(self.window.enrolling)
+        self.assertIn("转向左边", self.window.enroll_status.text())
+        worker.owner_sample.emit((feature(), 1.9))  # full profile: unusable
+        for _ in range(3):
+            worker.owner_sample.emit((feature(), -0.7))
+        self.assertIn("向左 3/3", self.window.enroll_status.text())
+        self.assertTrue(self.window.enrolling)
+        for _ in range(3):
+            worker.owner_sample.emit((feature(), 0.6))
+        self.assertFalse(self.window.enrolling)
+        self.assertEqual(len(self.window.owner_features), 12)
+        self.assertIn("侧脸 6 张", self.window.enroll_status.text())
+
+    def test_enrollment_without_side_views_still_works_but_says_so(self):
+        worker = self.start()
+        self.window.start_enroll()
+        for _ in range(8):
+            worker.owner_sample.emit((np.random.rand(1, 128).astype(np.float32), 0.0))
+        worker.owner_sample.emit((np.random.rand(1, 128).astype(np.float32), -0.5))
+        self.window.finish_enroll()  # the 25 s ran out
+        self.assertEqual(len(self.window.owner_features), 7)
+        self.assertIn("没录够", self.window.enroll_status.text())
+        self.assertIn("向右", self.window.enroll_status.text())
 
     def test_enrollment_requires_monitoring(self):
         self.window.start_enroll()
@@ -900,6 +1277,64 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.assertEqual(self.window.start_button.text(), "重新开始")
         self.assertIn("测试摄像头不可用", self.window.status_hint.text())
 
+    def lose_camera(self, worker):
+        worker.recoverable = True
+        worker.failed.emit("摄像头连续读取失败。")
+        worker.finished.emit()
+
+    def test_lost_camera_reconnects_quietly(self):
+        worker = self.start()
+        self.window.hide()  # e.g. collapsed to the menu bar while watching
+        self.lose_camera(worker)
+        self.assertEqual(worker.stop_calls, 1)
+        self.assertIsNone(self.window.worker)
+        self.assertTrue(self.window.reconnecting)
+        self.assertEqual(self.window.status_label.text(), "正在重连")
+        self.assertIn("第 1/", self.window.status_hint.text())
+        self.assertFalse(self.window.isVisible())  # no pop-up while retrying
+        self.assertTrue(self.window.reconnect_timer.isActive())
+        self.assertEqual(self.window.reconnect_timer.interval(), 2000)
+        self.window.retry_camera()  # the timer fires
+        second = self.window.worker
+        self.assertIsNot(second, worker)
+        self.assertTrue(second.started)
+        second.opened.emit()
+        self.frame(1, 0.0)  # a picture again: back to normal
+        self.assertFalse(self.window.reconnecting)
+        self.assertEqual(self.window.reconnect_attempt, 0)
+        self.assertEqual(self.window.status_label.text(), "监测中")
+
+    def test_stop_while_waiting_to_reconnect(self):
+        self.lose_camera(self.start())
+        self.window.toggle_monitoring()  # the user presses 停止监测
+        self.assertFalse(self.window.reconnecting)
+        self.assertFalse(self.window.reconnect_timer.isActive())
+        self.assertIsNone(self.window.worker)
+        self.assertEqual(self.window.start_button.text(), "开始监测")
+        self.assertEqual(self.window.status_label.text(), "已停止")
+
+    def test_gives_up_after_all_attempts_and_says_so(self):
+        worker = self.start()
+        for _ in self.window.RECONNECT_DELAYS:
+            self.lose_camera(worker)
+            self.window.retry_camera()
+            worker = self.window.worker
+        worker.recoverable = True
+        worker.failed.emit("摄像头连续读取失败。")
+        worker.finished.emit()
+        self.assertFalse(self.window.reconnecting)
+        self.assertFalse(self.window.reconnect_timer.isActive())
+        self.assertEqual(self.window.start_button.text(), "重新开始")
+        self.assertEqual(self.window.status_label.text(), "监测未启动")
+
+    def test_permission_errors_are_not_retried(self):
+        worker = self.start()
+        worker.recoverable = False
+        worker.failed.emit("没有摄像头权限。")
+        worker.finished.emit()
+        self.assertFalse(self.window.reconnecting)
+        self.assertEqual(self.window.start_button.text(), "重新开始")
+
     def test_stop_cleans_overlay_and_ignores_late_frames(self):
         worker = self.start()
         self.trigger()
@@ -1141,6 +1576,54 @@ class MainWindowIntegrationTests(unittest.TestCase):
         finally:
             window.close()
             window.deleteLater()
+
+    def test_accent_colour_applies_live_and_is_remembered(self):
+        self.addCleanup(app_module.set_accent, "")
+        self.addCleanup(self.qt_app.setStyleSheet, "")
+        self.assertEqual(app_module.current_accent(), "")
+        self.assertTrue(self.window.accent_swatches[0].isChecked())  # theme default
+        pink = next(sw for sw in self.window.accent_swatches if sw.color == "#db2777")
+        pink.click()
+        self.assertEqual(app_module.current_accent(), "#db2777")
+        self.assertTrue(pink.isChecked())
+        self.assertIn("#db2777", self.qt_app.styleSheet())
+        self.assertEqual(storage_module.load_settings()["accent_color"], "#db2777")
+        window = self.make_window()  # a new window starts with the saved accent
+        try:
+            self.assertEqual(app_module.current_accent(), "#db2777")
+        finally:
+            window.close()
+            window.deleteLater()
+        self.window.accent_swatches[0].click()
+        self.assertEqual(app_module.current_accent(), "")
+        self.assertIn(app_module.THEMES["light"]["accent"], self.qt_app.styleSheet())
+
+    def test_custom_accent_from_colour_dialog(self):
+        self.addCleanup(app_module.set_accent, "")
+        with patch.object(app_module.QColorDialog, "getColor", return_value=app_module.QColor("#ffcc00")):
+            self.window.choose_accent_color()
+        self.assertEqual(app_module.current_accent(), "#ffcc00")
+        self.assertTrue(self.window.custom_swatch.isChecked())
+        self.assertEqual(self.window.custom_swatch.color, "#ffcc00")
+        self.assertEqual(app_module.theme()["on_accent"], "#111111")  # dark text on a light button
+        with patch.object(app_module.QColorDialog, "getColor", return_value=app_module.QColor()):
+            self.window.choose_accent_color()  # cancelled: nothing changes
+        self.assertEqual(app_module.current_accent(), "#ffcc00")
+
+    def test_every_accent_fits_every_theme(self):
+        self.addCleanup(app_module.set_theme, app_module.DEFAULT_THEME)
+        self.addCleanup(app_module.set_accent, "")
+        self.assertEqual(app_module.set_accent("not a colour"), "")
+        for name in app_module.THEMES:
+            app_module.set_theme(name)
+            dark = app_module._luma(app_module.THEMES[name]["bg"]) < 0.5
+            for _, color in app_module.ACCENT_PRESETS + (("黄", "#ffe066"),):
+                app_module.set_accent(color)
+                palette = app_module.theme()
+                self.assertNotIn("$", app_module.style_sheet())
+                # link text stays readable on the page background
+                gap = abs(app_module._luma(palette["accent_fg"]) - app_module._luma(palette["bg"]))
+                self.assertGreater(gap, 0.25, (name, color, dark))
 
     def test_every_theme_fills_every_colour(self):
         self.addCleanup(app_module.set_theme, app_module.DEFAULT_THEME)

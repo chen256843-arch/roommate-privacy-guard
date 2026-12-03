@@ -292,6 +292,139 @@ class _FakeCounter:
         return _faces(400)  # one stranger alone
 
 
+class _ScoreRecognizer:
+    """Owner score chosen per face by its x position; a missing x raises."""
+
+    def __init__(self, scores):
+        self.scores = scores
+
+    def feature(self, frame, face):
+        score = self.scores[int(face[0])]
+        if score is None:
+            raise RuntimeError("alignment failed")
+        return np.array([score], np.float32)
+
+    def best_match(self, feature, owner_features):
+        return float(feature[0])
+
+
+def _face(x, yaw=0.0, y=100, size=80):
+    """A YuNet row whose nose sits ``yaw`` half eye-distances off centre."""
+    cx = x + size / 2
+    half = size * 0.2
+    row = [x, y, size, size,
+           cx - half, y + 30, cx + half, y + 30,  # eyes
+           cx + yaw * half, y + 45,  # nose
+           cx - half, y + 60, cx + half, y + 60,  # mouth corners
+           0.9]
+    return row
+
+
+def _rows(*rows):
+    return np.array(rows, np.float32)
+
+
+class SideFaceTests(unittest.TestCase):
+    """2.10: a turned head is "can't tell", never a stranger."""
+
+    def setUp(self):
+        from privacy_guard.detection import CameraWorker
+
+        self.Worker = CameraWorker
+        self.worker = CameraWorker(0, MODEL)  # never started
+        self.worker.set_guard(True, owner_features=[np.ones(1, np.float32)])
+        self.frame = np.zeros((480, 640, 3), np.uint8)
+
+    def analyze(self, scores, rows, now, strict=False):
+        return self.worker._analyze(_ScoreRecognizer(scores), self.frame, rows, now, strict)
+
+    def test_yaw_from_landmarks(self):
+        from privacy_guard.detection import face_yaw
+
+        self.assertAlmostEqual(face_yaw(_face(100, 0.0)), 0.0, places=4)
+        self.assertAlmostEqual(face_yaw(_face(100, 0.7)), 0.7, places=4)
+        self.assertAlmostEqual(face_yaw(_face(100, -0.5)), -0.5, places=4)
+        profile = _face(100)
+        profile[4] = profile[6] = 140  # eyes on top of each other
+        profile[8] = 120
+        self.assertEqual(face_yaw(profile), -2.0)
+        self.assertIsNone(face_yaw([100, 100, 80, 80] + [0] * 10 + [0.9]))
+
+    def test_owner_turning_away_is_not_a_stranger(self):
+        owner, stranger, colors, _ = self.analyze({100: 0.12}, _rows(_face(100, 0.8)), 0.0)
+        self.assertFalse(owner)
+        self.assertFalse(stranger)
+        self.assertEqual(colors, [self.Worker._UNSURE_COLOR])
+
+    def test_front_face_that_does_not_match_is_a_stranger(self):
+        owner, stranger, colors, _ = self.analyze({100: 0.12}, _rows(_face(100, 0.1)), 0.0)
+        self.assertFalse(owner)
+        self.assertTrue(stranger)
+        self.assertEqual(colors, [self.Worker._GUEST_COLOR])
+
+    def test_borderline_score_or_failed_crop_is_unsure(self):
+        _, stranger, colors, _ = self.analyze({100: 0.33}, _rows(_face(100)), 0.0)
+        self.assertFalse(stranger)
+        self.assertEqual(colors, [self.Worker._UNSURE_COLOR])
+        _, stranger, colors, _ = self.analyze({300: None}, _rows(_face(300)), 5.0)
+        self.assertFalse(stranger)
+        self.assertEqual(colors, [self.Worker._UNSURE_COLOR])
+
+    def test_owner_keeps_being_the_owner_while_the_head_is_turned(self):
+        owner, _, _, _ = self.analyze({100: 0.8}, _rows(_face(100)), 0.0)
+        self.assertTrue(owner)
+        t = 0.0
+        for step in range(30):  # 10 s of watching with the head turned, drifting a bit
+            t += 0.33
+            x = 100 + step % 4
+            owner, stranger, colors, _ = self.analyze({x: 0.1}, _rows(_face(x, 0.9)), t)
+            self.assertTrue(owner)
+            self.assertFalse(stranger)
+            self.assertEqual(colors, [self.Worker._OWNER_COLOR])
+
+    def test_a_turned_face_elsewhere_or_later_does_not_inherit(self):
+        self.analyze({100: 0.8}, _rows(_face(100)), 0.0)
+        owner, _, colors, _ = self.analyze({400: 0.1}, _rows(_face(400, 0.9)), 0.3)
+        self.assertFalse(owner)  # a different spot
+        self.assertEqual(colors, [self.Worker._UNSURE_COLOR])
+        worker = self.Worker(0, MODEL)
+        worker.set_guard(True, owner_features=[np.ones(1, np.float32)])
+        worker._analyze(_ScoreRecognizer({100: 0.8}), self.frame, _rows(_face(100)), 0.0)
+        owner, *_ = worker._analyze(_ScoreRecognizer({100: 0.1}), self.frame,
+                                    _rows(_face(100, 0.9)), 3.0)
+        self.assertFalse(owner)  # gone for longer than the memory
+
+    def test_owner_briefly_lost_in_full_profile_is_remembered(self):
+        self.analyze({100: 0.8}, _rows(_face(100)), 0.0)
+        self.analyze({}, _rows(), 1.0)  # YuNet missed the face for a moment
+        owner, *_ = self.analyze({102: 0.1}, _rows(_face(102, 1.0)), 1.6)
+        self.assertTrue(owner)
+
+    def test_identity_check_never_uses_memory(self):
+        self.analyze({100: 0.8}, _rows(_face(100)), 0.0)
+        owner, *_ = self.analyze({100: 0.1}, _rows(_face(100, 0.9)), 0.3, strict=True)
+        self.assertFalse(owner)
+
+    def test_a_stranger_who_turns_away_stays_a_stranger(self):
+        self.analyze({100: 0.05}, _rows(_face(100)), 0.0)
+        _, stranger, colors, _ = self.analyze({100: 0.05}, _rows(_face(100, 0.9)), 0.33)
+        self.assertTrue(stranger)
+        self.assertEqual(colors, [self.Worker._GUEST_COLOR])
+
+    def test_new_template_forgets_who_was_where(self):
+        self.analyze({100: 0.8}, _rows(_face(100)), 0.0)
+        self.worker.set_guard(True, owner_features=[np.ones(1, np.float32)])
+        owner, *_ = self.analyze({100: 0.1}, _rows(_face(100, 0.9)), 0.3)
+        self.assertFalse(owner)
+
+    def test_enrollment_sample_carries_the_head_turn(self):
+        self.worker.set_enrolling(True)
+        *_, sample = self.analyze({100: 0.8}, _rows(_face(100, -0.6)), 0.0)
+        feature, yaw = sample
+        self.assertEqual(feature.shape, (1,))
+        self.assertAlmostEqual(yaw, -0.6, places=4)
+
+
 class WorkerRunLoopTests(unittest.TestCase):
     def test_analysis_every_frame_throttled_sface_and_real_time_clip(self):
         import tempfile
@@ -334,6 +467,94 @@ class WorkerRunLoopTests(unittest.TestCase):
             self.assertGreater(count, 20)
 
 
+class PowerSavingTests(unittest.TestCase):
+    def test_quiet_scene_samples_at_5fps_and_busy_at_10fps(self):
+        from privacy_guard import detection
+        from privacy_guard.detection import CameraWorker
+
+        worker = CameraWorker(0, MODEL)
+        self.assertEqual(worker.sample_interval(0, 100.0), detection.IDLE_SAMPLE_SECONDS)
+        self.assertEqual(worker.sample_interval(1, 100.1), detection.IDLE_SAMPLE_SECONDS)
+        # A second face (near or far) switches to 10 fps at once ...
+        self.assertEqual(worker.sample_interval(2, 100.2), detection.ACTIVE_SAMPLE_SECONDS)
+        # ... and it stays fast for a while after the scene calms down.
+        self.assertEqual(worker.sample_interval(1, 102.0), detection.ACTIVE_SAMPLE_SECONDS)
+        self.assertEqual(worker.sample_interval(1, 103.5), detection.IDLE_SAMPLE_SECONDS)
+        for setter in (lambda on: worker.set_camera_recording(on, Path(".")),
+                       worker.set_identify, worker.set_enrolling):
+            setter(True)
+            self.assertEqual(worker.sample_interval(0, 200.0), detection.ACTIVE_SAMPLE_SECONDS)
+            setter(False)
+            worker._busy_until = 0.0
+            self.assertEqual(worker.sample_interval(0, 200.0), detection.IDLE_SAMPLE_SECONDS)
+        self.assertEqual(detection.DNN_THREADS, 1)
+
+    def test_no_preview_image_is_built_while_nobody_sees_it(self):
+        from unittest.mock import patch
+
+        from PySide6.QtCore import Qt
+
+        from privacy_guard.detection import CameraWorker
+
+        worker = CameraWorker(0, MODEL)
+        worker.set_preview(False)
+        frames = []
+        worker.frame_ready.connect(
+            lambda img, count, ts: frames.append((img, count)), Qt.DirectConnection)
+        worker._open_camera = lambda: _FakeCapture(worker, 3)
+        with patch("privacy_guard.detection.FaceCounter", _FakeCounter), \
+                patch("privacy_guard.detection._preview_image") as draw:
+            worker.start()
+            self.assertTrue(worker.wait(15000))
+        self.assertEqual(len(frames), 3)
+        self.assertTrue(all(img is None and count == 1 for img, count in frames))
+        draw.assert_not_called()
+
+
+class CameraLostTests(unittest.TestCase):
+    def test_read_failures_are_marked_worth_retrying(self):
+        from unittest.mock import patch
+
+        from PySide6.QtCore import Qt
+
+        from privacy_guard.detection import CameraWorker
+
+        class DeadCapture(_FakeCapture):
+            def read(self):
+                return False, None
+
+        worker = CameraWorker(0, MODEL)
+        errors = []
+        worker.failed.connect(errors.append, Qt.DirectConnection)
+        worker._open_camera = lambda: DeadCapture(worker, 0)
+        with patch("privacy_guard.detection.FaceCounter", _FakeCounter):
+            worker.start()
+            self.assertTrue(worker.wait(15000))
+        self.assertTrue(worker.recoverable)
+        self.assertIn("连续读取失败", errors[0])
+
+    def test_other_failures_are_not(self):
+        from unittest.mock import patch
+
+        from PySide6.QtCore import Qt
+
+        from privacy_guard.detection import CameraWorker
+
+        worker = CameraWorker(0, MODEL)
+        errors = []
+        worker.failed.connect(errors.append, Qt.DirectConnection)
+
+        def denied():
+            raise RuntimeError("没有摄像头权限。")
+
+        worker._open_camera = denied
+        with patch("privacy_guard.detection.FaceCounter", _FakeCounter):
+            worker.start()
+            self.assertTrue(worker.wait(15000))
+        self.assertFalse(worker.recoverable)
+        self.assertEqual(errors, ["摄像头检测未能继续：没有摄像头权限。"])
+
+
 class OptionalRealImageTests(unittest.TestCase):
     def test_zero_one_and_two_real_faces(self) -> None:
         if not FACE_FIXTURE:
@@ -364,6 +585,30 @@ class OptionalRealImageTests(unittest.TestCase):
                 scores = [round(float(score), 5) for score in faces[:, -1]]
                 print(f"\n{name}: count={len(faces)}, confidence={scores}, inference={elapsed_ms:.1f} ms")
                 self.assertEqual(len(faces), expected)
+
+
+class NearFaceFilterTests(unittest.TestCase):
+    def test_split_by_distance(self):
+        from privacy_guard.detection import split_by_distance
+
+        faces = np.zeros((3, 15), np.float32)
+        faces[:, 2] = (200, 60, 20)  # widths on a 640-wide frame
+        near, far = split_by_distance(faces, 640, 0.10)
+        self.assertEqual(near[:, 2].tolist(), [200.0])
+        self.assertEqual(far[:, 2].tolist(), [60.0, 20.0])
+        near, far = split_by_distance(faces, 640, 0.0)
+        self.assertEqual(len(near), 3)
+        self.assertEqual(len(far), 0)
+        near, far = split_by_distance(np.empty((0, 15), np.float32), 640, 0.1)
+        self.assertEqual((len(near), len(far)), (0, 0))
+
+    def test_presets_are_increasing_and_start_with_off(self):
+        from privacy_guard.detection import NEAR_FACE_PRESETS
+
+        values = [v for _, v in NEAR_FACE_PRESETS]
+        self.assertEqual(values[0], 0.0)
+        self.assertEqual(values, sorted(values))
+
 
 
 if __name__ == "__main__":

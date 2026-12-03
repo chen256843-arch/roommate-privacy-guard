@@ -1,7 +1,8 @@
 """Merging camera + screen + microphone into one video (2.6).
 
 Uses small synthetic clips written with the real recorders; the H.264/AAC
-encoder is the real Windows Media Foundation one (skipped on other systems).
+encoder is the real system one: Windows Media Foundation, or on macOS
+OpenCV H.264 + AVFoundation AAC (skipped on other systems).
 Nothing is ever sent to the real Recycle Bin: ``recycle_fn`` is injected.
 """
 
@@ -27,12 +28,14 @@ from privacy_guard.merge import (
     MERGED_NAME, MergeQueue, MergeResult, compose, find_sessions, is_mergeable,
     merge_session, mp4_has_audio, pip_rect, send_to_recycle_bin,
 )
-from privacy_guard.mfwriter import MFError, MFVideoWriter
+from privacy_guard.merge import MFError, MFVideoWriter
 from privacy_guard.recording import (
     TIMELINE_NAME, AudioRecorder, VideoSink, note_track_start,
 )
 
 WINDOWS = sys.platform == "win32"
+MAC = sys.platform == "darwin"
+HAS_WRITER = WINDOWS or MAC
 SCREEN_BGR = (60, 60, 60)
 CAMERA_BGR = (0, 0, 200)
 
@@ -182,7 +185,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(find_sessions(two), [two])
 
 
-@unittest.skipUnless(WINDOWS, "Media Foundation is Windows-only")
+@unittest.skipUnless(HAS_WRITER, "needs the Windows or macOS H.264/AAC writer")
 class MFWriterTests(unittest.TestCase):
     def test_h264_aac_file_with_correct_colors_and_audio_track(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -223,7 +226,7 @@ class MFWriterTests(unittest.TestCase):
                 MFVideoWriter(Path(tmp) / "rate.mp4", 64, 48, audio_rate=16000)
 
 
-@unittest.skipUnless(WINDOWS, "Media Foundation is Windows-only")
+@unittest.skipUnless(HAS_WRITER, "needs the Windows or macOS H.264/AAC writer")
 class MergeSessionTests(unittest.TestCase):
     def setUp(self):
         RecordingWriter.instances = []
@@ -336,7 +339,7 @@ class MergeSessionTests(unittest.TestCase):
             self.assertEqual([p.name for p in folder.iterdir()], ["camera.mp4"])
 
 
-@unittest.skipUnless(WINDOWS, "Media Foundation is Windows-only")
+@unittest.skipUnless(HAS_WRITER, "needs the Windows or macOS H.264/AAC writer")
 class SelfTestTests(unittest.TestCase):
     def test_packaging_selftest_merges_with_audio(self):
         from privacy_guard.merge import selftest
@@ -357,6 +360,11 @@ class RecycleSafetyTests(unittest.TestCase):
 
     def test_nothing_to_do_is_success(self):
         self.assertTrue(send_to_recycle_bin([Path("Z:/definitely/missing.mp4")]))
+
+    @unittest.skipUnless(MAC, "macOS only")
+    def test_local_disk_has_trash_on_mac(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(merge_module._drive_has_recycle_bin(Path(tmp) / "x.mp4"))
 
     @unittest.skipUnless(WINDOWS, "Windows only")
     def test_network_paths_have_no_recycle_bin(self):
