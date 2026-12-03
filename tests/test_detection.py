@@ -170,6 +170,28 @@ class WorkerSnapshotTests(unittest.TestCase):
             self.assertTrue(target.is_file())
 
 
+class SnapshotQueueTests(unittest.TestCase):
+    def test_two_requests_before_a_frame_both_get_their_photo(self):
+        import tempfile
+
+        from PySide6.QtCore import Qt
+
+        from privacy_guard.detection import CameraWorker
+
+        worker = CameraWorker(0, MODEL)
+        saved = []
+        worker.snapshot_saved.connect(lambda path, ok: saved.append((Path(path).name, ok)),
+                                      Qt.DirectConnection)
+        with tempfile.TemporaryDirectory() as tmp:
+            worker.request_snapshot(Path(tmp) / "a.jpg")
+            worker.request_snapshot(Path(tmp) / "b.jpg")
+            worker._take_pending_snapshot(np.zeros((480, 640, 3), np.uint8))
+            self.assertTrue((Path(tmp) / "a.jpg").is_file() and (Path(tmp) / "b.jpg").is_file())
+        self.assertEqual(saved, [("a.jpg", True), ("b.jpg", True)])
+        worker._take_pending_snapshot(np.zeros((480, 640, 3), np.uint8))  # nothing left
+        self.assertEqual(len(saved), 2)
+
+
 class _FakeRecognizer:
     """Counts feature calls; a face matches the owner when its x < 300."""
 
@@ -585,6 +607,144 @@ class OptionalRealImageTests(unittest.TestCase):
                 scores = [round(float(score), 5) for score in faces[:, -1]]
                 print(f"\n{name}: count={len(faces)}, confidence={scores}, inference={elapsed_ms:.1f} ms")
                 self.assertEqual(len(faces), expected)
+
+
+def _eyes_frame(shift, distance=60, eyes_y=200, cx=320):
+    """Gray frame with two drawn eyes; ``shift`` moves both irises (-1..1)."""
+    gray = np.full((480, 640), 150, np.uint8)
+    for x in (cx - distance / 2, cx + distance / 2):
+        size = (int(0.24 * distance), int(0.09 * distance))
+        cv2.ellipse(gray, (int(x), eyes_y), size, 0, 0, 360, 230, -1)
+        cv2.ellipse(gray, (int(x), eyes_y), size, 0, 180, 360, 60, 2)
+        iris_x = int(x + shift * 0.24 * distance * 0.6)
+        cv2.circle(gray, (iris_x, eyes_y), int(0.08 * distance), 45, -1)
+        cv2.circle(gray, (iris_x, eyes_y), int(0.035 * distance), 15, -1)
+    return gray
+
+
+def _eyes_row(yaw=0.0, distance=60, eyes_y=200, cx=320, nose=0.5):
+    """YuNet row matching :func:`_eyes_frame`; ``nose`` = pitch ratio."""
+    half = distance / 2
+    return np.array([cx - distance, eyes_y - 0.6 * distance, 2 * distance, 2 * distance,
+                     cx - half, eyes_y, cx + half, eyes_y,
+                     cx + yaw * half, eyes_y + nose * distance,
+                     cx - 0.4 * distance, eyes_y + distance,
+                     cx + 0.4 * distance, eyes_y + distance, 0.9], np.float32)
+
+
+class GazeTests(unittest.TestCase):
+    """2.12: who is looking at the screen (look mode)."""
+
+    def test_head_turn_in_degrees(self):
+        from privacy_guard.detection import head_yaw_degrees
+
+        self.assertAlmostEqual(head_yaw_degrees(_eyes_row(0.0)), 0.0, places=3)
+        self.assertAlmostEqual(head_yaw_degrees(_eyes_row(0.425)), 30.0, places=1)
+        self.assertLess(head_yaw_degrees(_eyes_row(-0.425)), 0)
+        self.assertAlmostEqual(head_yaw_degrees(_eyes_row(2.0)), 90.0, places=1)
+        self.assertIsNone(head_yaw_degrees(np.zeros(4, np.float32)))
+
+    def test_pitch_from_nose_height(self):
+        from privacy_guard.detection import face_pitch
+
+        self.assertAlmostEqual(face_pitch(_eyes_row(nose=0.5)), 0.5, places=3)
+        self.assertAlmostEqual(face_pitch(_eyes_row(nose=0.9)), 0.9, places=3)
+
+    def test_iris_position_inside_the_eye(self):
+        from privacy_guard.detection import iris_offset
+
+        row = _eyes_row()
+        self.assertAlmostEqual(iris_offset(_eyes_frame(0.0), row), 0.0, delta=0.08)
+        right = iris_offset(_eyes_frame(1.0), row)
+        left = iris_offset(_eyes_frame(-1.0), row)
+        self.assertGreater(right, 0.3)
+        self.assertLess(left, -0.3)
+        self.assertGreater(iris_offset(_eyes_frame(1.0), row), iris_offset(_eyes_frame(0.5), row))
+
+    def test_iris_ignored_when_eyes_are_small_or_flat(self):
+        from privacy_guard.detection import iris_offset
+
+        self.assertIsNone(iris_offset(_eyes_frame(1.0, distance=24), _eyes_row(distance=24)))
+        flat = np.full((480, 640), 120, np.uint8)  # eyes closed / dark room
+        self.assertIsNone(iris_offset(flat, _eyes_row()))
+
+    def test_looking_at_screen(self):
+        from privacy_guard.detection import looking_at_screen
+
+        flat = np.full((480, 640), 120, np.uint8)  # eyes can't be read
+        self.assertTrue(looking_at_screen(_eyes_frame(0.0), _eyes_row(0.0)))
+        self.assertTrue(looking_at_screen(flat, _eyes_row(0.15)))  # ~10°
+        # When in doubt, guilty: eyes unreadable, a ~32° head turn could be a
+        # side-eye peek, so it counts.
+        self.assertTrue(looking_at_screen(flat, _eyes_row(0.45)))
+        self.assertTrue(looking_at_screen(flat, np.zeros(4, np.float32)))  # no landmarks
+        # Clearly away: profile, beyond what eyes can make up, head bent to a phone.
+        self.assertFalse(looking_at_screen(flat, _eyes_row(2.0)))
+        self.assertFalse(looking_at_screen(flat, _eyes_row(0.7)))  # ~55°
+        self.assertFalse(looking_at_screen(flat, _eyes_row(0.0, nose=0.9)))
+        # Eyes readable and turned further away than the head: not looking.
+        self.assertFalse(looking_at_screen(_eyes_frame(1.0), _eyes_row(0.45)))
+
+    def test_side_eye_peek_counts_as_looking(self):
+        from privacy_guard.detection import gaze_degrees, looking_at_screen
+
+        # Head turned ~25° to the image right, irises turned back to the left.
+        row = _eyes_row(0.36)
+        peek = _eyes_frame(-1.0)
+        self.assertLess(abs(gaze_degrees(peek, row)), 18)
+        self.assertTrue(looking_at_screen(peek, row))
+        # Same head turn, eyes turned further away: not looking.
+        self.assertFalse(looking_at_screen(_eyes_frame(1.0), row))
+
+    def test_peekers_exclude_the_owner(self):
+        from privacy_guard.detection import count_peekers
+
+        faces = _rows(_face(100, size=120), _face(400, size=80))
+        # Owner recognized: only the other person counts.
+        self.assertEqual(count_peekers(faces, ["owner", "stranger"], [True, True]), 1)
+        self.assertEqual(count_peekers(faces, ["owner", "stranger"], [True, False]), 0)
+        # Owner recognized on the small face: the big one looking counts.
+        self.assertEqual(count_peekers(faces, ["unsure", "owner"], [True, True]), 1)
+        # Nobody recognized (no enrollment): the biggest face is you.
+        self.assertEqual(count_peekers(faces, [None, None], [True, False]), 0)
+        self.assertEqual(count_peekers(faces, None, [True, True]), 1)
+        self.assertEqual(count_peekers(faces[:1], None, [True]), 0)
+        # A sure stranger is never taken for you, even as the biggest face.
+        self.assertEqual(count_peekers(faces, ["stranger", "unsure"], [True, False]), 1)
+        self.assertEqual(count_peekers(faces, ["stranger", "unsure"], [True, True]), 1)
+        self.assertEqual(count_peekers(faces, ["stranger", "stranger"], [True, True]), 2)
+        self.assertEqual(count_peekers(np.empty((0, 15), np.float32), None, []), 0)
+
+    def test_worker_reports_gaze_every_frame_only_in_look_mode(self):
+        from unittest.mock import patch
+
+        from PySide6.QtCore import Qt
+
+        from privacy_guard.detection import CameraWorker
+
+        for on in (False, True):
+            worker = CameraWorker(0, MODEL)
+            worker._load_recognizer = lambda: _FakeRecognizer()
+            worker.set_guard(False, owner_features=[np.ones(1, np.float32)])
+            worker.set_gaze(on)
+            reports, frames = [], []
+            worker.gaze.connect(lambda p, l, ts: reports.append((p, l, ts)), Qt.DirectConnection)
+            worker.frame_ready.connect(lambda img, n, ts: frames.append(ts), Qt.DirectConnection)
+            worker._open_camera = lambda: _FakeCapture(worker, 4)
+            with patch("privacy_guard.detection.FaceCounter", _FakeCounter):
+                worker.start()
+                self.assertTrue(worker.wait(15000))
+            self.assertEqual(len(frames), 4)
+            self.assertEqual(len(reports), 4 if on else 0)
+            if on:
+                self.assertEqual([r[2] for r in reports], frames)
+
+    def test_preview_marks_faces_that_look(self):
+        frame = np.zeros((480, 640, 3), np.uint8)
+        faces = _rows(_face(100), _face(400))
+        plain = _preview_image(frame, faces)
+        marked = _preview_image(frame, faces, looking=[False, True])
+        self.assertNotEqual(plain, marked)
 
 
 class NearFaceFilterTests(unittest.TestCase):

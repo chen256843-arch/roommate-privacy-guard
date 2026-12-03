@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import time
 from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -56,6 +57,12 @@ class FakeCameraWorker(QObject):
 
     def set_min_face_ratio(self, ratio):
         self.min_face_ratio = float(ratio)
+
+    gaze = Signal(int, int, float)
+    gaze_on = None
+
+    def set_gaze(self, on):
+        self.gaze_on = bool(on)
 
     preview = None
 
@@ -801,6 +808,444 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.assertTrue(self.window.rec.active)
         self.assertEqual(worker.snapshots, [])
         self.assertEqual(self.grabs, [])
+
+    # ---- 防动电脑: someone else uses the Mac -> mail, then sleep -----------
+    def intruder_setup(self, send_ok=True):
+        w = self.window
+        w.owner_features = [np.ones((1, 128), np.float32)]
+        w.intruder_enabled = True
+        w.mail_to, w.mail_from = "me@qq.com", "bot@qq.com"
+        self.sleeps = []
+        self.mails = []
+        w.sleep_fn = lambda: self.sleeps.append(True)
+        w.input_age_fn = lambda: 0.5  # keyboard / trackpad in use
+        w.locked = False
+        w.locked_fn = lambda: w.locked
+
+        class Keychain:
+            @staticmethod
+            def load_password(account):
+                return "code"
+        w.keychain = Keychain
+
+        def send(message, sender, password, host, port):
+            self.mails.append((message["Subject"], [a.get_filename() for a in message.iter_attachments()],
+                               password))
+            if not send_ok:
+                raise RuntimeError("offline")
+        w.send_fn = send
+        return self.start()
+
+    def wait_for(self, condition, seconds=3.0):
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            self.qt_app.processEvents()
+            time.sleep(0.01)
+        return condition()
+
+    def stranger_typing(self, start, end):
+        t = start
+        while t <= end + 1e-9:
+            self.analysis(False, True, t)
+            t += 0.5
+
+    def answer_photo(self, worker):
+        path = worker.snapshots[-1]
+        worker.snapshot_saved.emit(str(path), True)
+        return path
+
+    def test_stranger_typing_mails_then_sleeps(self):
+        worker = self.intruder_setup()
+        self.assertTrue(worker.guard[0])  # recognition runs for this feature
+        self.stranger_typing(0.0, 3.5)
+        self.assertEqual(worker.snapshots, [])  # not yet 4 s
+        self.stranger_typing(4.0, 4.0)
+        self.assertEqual(len(worker.snapshots), 1)
+        self.assertIn("有人在用你的电脑", worker.snapshots[0].name)
+        self.assertTrue(self.window.settings["lockdown_pending"])  # saved before sleeping
+        self.answer_photo(worker)
+        self.assertTrue(self.wait_for(lambda: self.sleeps))
+        subject, files, password = self.mails[0]
+        self.assertIn("有人在用你的电脑", subject)
+        self.assertTrue(any("screen" in name for name in files))  # the screenshot
+        self.assertEqual(password, "code")
+        self.assertEqual(self.window.intruder.phase, "wait_unlock")
+        self.assertFalse(self.window.overlays)  # nothing shown on screen
+
+    def test_guard_recording_does_not_restart_before_sleep(self):
+        worker = self.intruder_setup()
+        self.window.guard_enabled = True
+        self.window.guardsnap_toggle.setChecked(False)
+        self.window.on_guard_snapshot_toggled()
+        self.stranger_typing(0.0, 4.0)
+        self.assertTrue(self.window.rec.active)  # guard mode recording
+        self.answer_photo(worker)
+        self.assertTrue(self.wait_for(lambda: self.sleeps))
+        self.assertFalse(self.window.rec.active)
+        self.analysis(False, True, 4.5)  # one more frame before the Mac is asleep
+        self.assertFalse(self.window.rec.active)
+
+    def test_no_action_without_input_or_for_unsure_or_owner(self):
+        worker = self.intruder_setup()
+        self.window.input_age_fn = lambda: 30.0  # nobody touches the keyboard
+        self.stranger_typing(0.0, 8.0)
+        self.window.input_age_fn = lambda: 0.5
+        for ts in (8.5, 9.0, 9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5):
+            self.analysis(False, False, ts)  # side face / can't tell
+        for ts in (13.0, 14.0, 15.0, 16.0, 17.0, 18.0):
+            self.analysis(True, False, ts)  # you
+        self.assertEqual(worker.snapshots, [])
+        self.assertEqual(self.sleeps, [])
+
+    def test_mail_failure_is_kept_and_still_sleeps(self):
+        worker = self.intruder_setup(send_ok=False)
+        self.stranger_typing(0.0, 4.0)
+        self.answer_photo(worker)
+        self.assertTrue(self.wait_for(lambda: self.sleeps))
+        self.assertEqual(app_module.mailer.outbox_count(self.window.outbox_dir()), 1)
+
+    def test_photo_missing_still_mails_and_sleeps(self):
+        self.intruder_setup()
+        self.stranger_typing(0.0, 4.0)  # the photo never arrives
+        self.assertTrue(self.wait_for(lambda: self.sleeps, 6.0))
+        self.assertEqual(len(self.mails), 1)
+
+    def after_intruder_sleep(self, worker):
+        self.stranger_typing(0.0, 4.0)
+        self.answer_photo(worker)
+        self.assertTrue(self.wait_for(lambda: self.sleeps))
+        self.mails.clear()
+
+    class Woke:
+        def __init__(self):
+            self.next = False
+
+        def woke(self):
+            woke, self.next = self.next, False
+            return woke
+
+    def test_opening_again_mails_and_owner_cancels_sleep(self):
+        worker = self.intruder_setup()
+        self.after_intruder_sleep(worker)
+        watcher = self.window.sleep_watcher = self.Woke()
+        self.window.poll_system()  # pmset just ran, Mac still awake
+        self.assertEqual(self.window.intruder.phase, "wait_unlock")
+        watcher.next, self.window.locked = True, True
+        self.window.poll_system()  # woke at the lock screen
+        self.assertEqual(self.window.intruder.phase, "wait_unlock")
+        self.window.locked = False
+        self.window.poll_system()  # unlocked
+        self.assertEqual(self.window.intruder.phase, "verify")
+        self.frame(1, 10.0)  # first camera frame: mail the opening
+        self.answer_photo(worker)
+        self.assertTrue(self.wait_for(lambda: self.mails))
+        self.assertIn("电脑被打开了", self.mails[0][0])
+        for ts in (10.5, 11.0, 11.5):
+            self.frame(1, ts)
+        self.analysis(True, False, 12.0)  # recognized once: that's enough
+        self.assertEqual(self.window.intruder.phase, "idle")
+        self.assertFalse(self.window.settings["lockdown_pending"])
+        for ts in range(13, 40):
+            self.frame(1, float(ts))
+        self.assertEqual(len(self.sleeps), 1)  # no second sleep
+
+    def test_not_recognized_in_time_sleeps_again_then_gives_up(self):
+        worker = self.intruder_setup()
+        self.after_intruder_sleep(worker)
+        self.window.sleep_watcher = self.Woke()
+        t = 10.0
+        for round_ in range(1, 4):
+            self.window.sleep_watcher.next = True
+            self.window.poll_system()
+            self.assertEqual(self.window.intruder.phase, "verify")
+            for _ in range(int(self.window.intruder.grace * 2) + 1):
+                t += 0.5
+                self.frame(0, t)  # nobody / covered camera
+                if self.window._intruding:
+                    break
+            if worker.snapshots:
+                worker.snapshot_saved.emit(str(worker.snapshots[-1]), True)
+            self.assertTrue(self.wait_for(lambda: len(self.sleeps) == round_ + 1, 6.0))
+            self.assertEqual(self.window.lockdown_sleeps, round_)
+        # Fourth opening without you: stop sleeping, say so by mail.
+        self.window.sleep_watcher.next = True
+        self.window.poll_system()
+        for _ in range(60):
+            t += 0.5
+            self.frame(0, t)
+        self.assertTrue(self.wait_for(lambda: any("已停止自动休眠" in m[0] for m in self.mails)))
+        self.assertEqual(len(self.sleeps), 4)
+        self.assertFalse(self.window.lockdown_pending)
+
+    def test_relaunch_resumes_lockdown(self):
+        self.window.owner_features = [np.ones((1, 128), np.float32)]
+        self.window.intruder_enabled = True
+        self.window.lockdown_pending = True
+        self.assertTrue(self.window.resume_lockdown(already_woke=True))
+        self.assertTrue(self.window.active)  # monitoring started by itself
+        self.window.poll_system()
+        self.assertEqual(self.window.intruder.phase, "verify")
+
+    def test_feature_needs_owner_and_saves_mail_fields(self):
+        w = self.window
+        w.owner_features = []
+        w.intruder_toggle.setChecked(True)
+        w.on_intruder_toggled()
+        self.assertFalse(w.intruder_enabled)
+        self.assertIn("录入本人面孔", w.mail_status.text())
+        w.owner_features = [np.ones((1, 128), np.float32)]
+        w.intruder_toggle.setChecked(True)
+        w.on_intruder_toggled()
+        self.assertTrue(w.intruder_enabled)
+        w.mail_to_edit.setText("me@qq.com")
+        w.mail_from_edit.setText("bot@163.com")
+        w.on_mail_fields_changed()
+        self.assertEqual((w.settings["mail_to"], w.settings["mail_from"]), ("me@qq.com", "bot@163.com"))
+        self.assertIn("smtp.163.com", w.mail_status.text())
+        self.assertTrue(w.settings["intruder_enabled"])
+
+    def test_two_captures_waiting_at_once_both_mail(self):
+        worker = self.intruder_setup()
+        self.window.capture_and_mail("第一封", "a")
+        self.window.capture_and_mail("第二封", "b")
+        for path in list(worker.snapshots):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"\xff\xd8photo")  # the fake camera does not write files
+            worker.snapshot_saved.emit(str(path), True)
+        self.assertTrue(self.wait_for(lambda: len(self.mails) == 2))
+        subjects = sorted(m[0] for m in self.mails)
+        self.assertTrue(any("第一封" in s for s in subjects) and any("第二封" in s for s in subjects))
+        self.assertTrue(all(any("camera" in f for f in m[1]) for m in self.mails))  # each got its photo
+
+    def test_failed_test_mail_is_not_queued_and_status_is_honest(self):
+        self.intruder_setup(send_ok=False)
+        self.window.mail_to_edit.setText("me@qq.com")
+        self.window.mail_from_edit.setText("bot@qq.com")
+        self.window.send_test_mail()
+        self.assertTrue(self.wait_for(lambda: "没发出去" in self.window.mail_status.text()))
+        self.assertNotIn("补发", self.window.mail_status.text())
+        self.assertEqual(app_module.mailer.outbox_count(self.window.outbox_dir()), 0)
+        self.window.mail_to = ""  # no mailbox: says so, nothing queued
+        self.window.send_mail("x", "y", [])
+        self.assertIn("没有设置邮箱", self.window.mail_status.text())
+        self.assertEqual(app_module.mailer.outbox_count(self.window.outbox_dir()), 0)
+
+    def test_tests_never_reach_a_real_mail_server(self):
+        w = self.window
+        self.assertIsNone(w.outbox_flush_fn)
+        with self.assertRaises(app_module.mailer.MailError):
+            w.send_fn(None, "a@qq.com", "code", "", 0)
+
+    def test_test_mail_is_silent(self):
+        self.intruder_setup()
+        self.window.mail_to_edit.setText("me@qq.com")
+        self.window.mail_from_edit.setText("bot@qq.com")
+        self.window.send_test_mail()
+        self.assertTrue(self.wait_for(lambda: "已发出" in self.window.mail_status.text()))
+        self.assertEqual(self.sleeps, [])
+
+    # ---- start-up options: 开机自启, 打开就开始监测 --------------------------
+    class Agent:
+        def __init__(self):
+            self.calls = []
+
+        def install_launch_agent(self, **kw):
+            self.calls.append("install")
+            self.kw = kw
+
+        def remove_launch_agent(self):
+            self.calls.append("remove")
+
+    def test_autostart_switch_manages_the_login_item(self):
+        w = self.window
+        agent = w.login_agent = self.Agent()
+        w.autostart_toggle.setChecked(True)
+        w.on_autostart_toggled()
+        self.assertTrue(w.settings["autostart"])
+        w.intruder_enabled = True  # 防动电脑 still needs the item
+        w.autostart_toggle.setChecked(False)
+        w.on_autostart_toggled()
+        w.intruder_enabled = False
+        w.sync_login_agent()
+        self.assertEqual(agent.calls, ["install", "install", "remove"])
+        self.assertFalse(w.settings["autostart"])
+
+    def test_auto_monitor_starts_camera_on_launch(self):
+        w = self.window
+        w.launched()
+        self.assertIsNone(w.worker)  # off by default
+        w.auto_monitor_toggle.setChecked(True)
+        w.on_auto_monitor_toggled()
+        self.assertTrue(w.settings["auto_monitor"])
+        w.launched(at_login=True)
+        self.assertIsInstance(w.worker, FakeCameraWorker)
+        self.assertTrue(w.active)
+        w.launched()  # already running: no second worker
+        self.assertTrue(w.active)
+
+    def test_launch_keeps_login_item_in_step(self):
+        w = self.window
+        agent = w.login_agent = self.Agent()
+        w.launched()  # both off: an old item is removed
+        w.autostart = True
+        w.launched()  # upgraded / follows a moved app
+        self.assertEqual(agent.calls, ["remove", "install"])
+        self.assertEqual(agent.kw["settings"], app_module.storage.SETTINGS_FILE)
+
+    def test_background_start_does_not_pop_the_window(self):
+        w = self.window
+        w.hide()
+        w.quiet_start(5.0)
+        w.on_app_state(Qt.ApplicationState.ApplicationActive)  # macOS activating the new app
+        self.assertFalse(w.isVisible())
+        with patch("privacy_guard.app.time.monotonic", return_value=time.monotonic() + 6):
+            w.on_app_state(Qt.ApplicationState.ApplicationActive)  # a real Dock click later
+        self.assertTrue(w.isVisible())
+
+    def test_who_stays_when_started_at_login_or_wake(self):
+        stay = app_module.should_stay_at_login
+        self.assertFalse(stay({}))
+        self.assertTrue(stay({"autostart": True}))
+        self.assertFalse(stay({"lockdown_pending": True}))  # feature off
+        self.assertTrue(stay({"lockdown_pending": True, "intruder_enabled": True}))
+
+    def test_start_up_options_default_off(self):
+        self.assertFalse(self.window.autostart_toggle.isChecked())
+        self.assertFalse(self.window.auto_monitor_toggle.isChecked())
+
+    # ---- reopen (Dock click / open again) brings back a hidden window -----
+    def test_reopen_restores_window_hidden_by_collapse(self):
+        self.window.hide()  # what 收起 does
+        self.qt_app.processEvents()
+        self.window.on_app_state(Qt.ApplicationState.ApplicationInactive)
+        self.assertFalse(self.window.isVisible())
+        self.window.on_app_state(Qt.ApplicationState.ApplicationActive)
+        self.assertTrue(self.window.isVisible())
+
+    def test_reopen_leaves_mini_mode_and_cover_alone(self):
+        self.window.enter_mini_mode()
+        self.window.on_app_state(Qt.ApplicationState.ApplicationActive)
+        self.assertFalse(self.window.isVisible())
+        self.assertTrue(self.window.mini_showing())
+        self.window.restore()
+        self.window.hide()
+        self.window.show_alert(0, is_test=True)
+        self.window.on_app_state(Qt.ApplicationState.ApplicationActive)
+        self.assertFalse(self.window.isVisible())
+        self.window.dismiss_alert(mark_incident=False)
+
+    def test_reopen_signal_is_connected(self):
+        self.window.hide()
+        self.qt_app.applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)
+        self.assertTrue(self.window.isVisible())
+
+    # ---- 2.12 look mode: record two people, cover only when someone looks --
+    def gaze_frame(self, count, peekers, ts):
+        # The worker sends gaze just before frame_ready for the same frame.
+        with patch("privacy_guard.app.time.monotonic", return_value=ts):
+            self.window.worker.gaze.emit(peekers, peekers, ts)
+        self.frame(count, ts)
+
+    def set_mode(self, mode):
+        combo = self.window.mode_combo
+        combo.setCurrentIndex(combo.findData(mode))
+        combo.activated.emit(combo.currentIndex())
+
+    def test_look_mode_records_two_people_without_blackout(self):
+        worker = self.start()
+        self.set_mode("gaze")
+        self.assertTrue(worker.gaze_on)
+        for ts in (0.0, 0.4, 0.8, 1.2, 1.6, 2.0):
+            self.gaze_frame(2, 0, ts)
+        self.assertFalse(self.window.overlays)
+        self.assertTrue(self.window.rec.active)  # two people: recording only
+        self.assertIn("只录像", self.window.status_hint.text())
+        self.assertIn("看屏幕才遮挡", self.window.arm_label.text())
+
+    def test_look_mode_covers_when_someone_else_looks(self):
+        worker = self.start()
+        self.set_mode("gaze")
+        self.gaze_frame(2, 0, 0.0)
+        self.gaze_frame(2, 1, 0.4)
+        self.gaze_frame(2, 1, 0.8)
+        self.assertFalse(self.window.overlays)  # needs 0.8 s of looking
+        self.gaze_frame(2, 0, 1.0)  # one missed frame keeps the look going
+        self.gaze_frame(2, 1, 1.25)
+        self.assertTrue(self.window.overlays)
+        self.assertEqual(self.window.status_label.text(), "有人在看屏幕")
+        self.assertTrue(any("偷看" in path.name for path in worker.snapshots))
+
+    def test_look_mode_glance_away_restarts_the_hold(self):
+        self.start()
+        self.set_mode("gaze")
+        self.gaze_frame(2, 1, 0.0)
+        self.gaze_frame(2, 0, 0.5)  # gone for 0.5 s > hold
+        self.gaze_frame(2, 1, 0.6)
+        self.gaze_frame(2, 1, 1.0)
+        self.assertFalse(self.window.overlays)
+        self.gaze_frame(2, 1, 1.45)
+        self.assertTrue(self.window.overlays)
+
+    def test_look_mode_blackout_closes_when_nobody_looks(self):
+        self.start()
+        self.set_mode("gaze")
+        for ts in (0.0, 0.4, 0.8):
+            self.gaze_frame(2, 1, ts)
+        self.assertTrue(self.window.overlays)
+        for ts in (1.2, 1.6, 2.0, 2.4):
+            self.gaze_frame(2, 1, ts)  # still looking at the black screen
+        self.assertTrue(self.window.overlays)
+        for ts in (2.8, 3.2, 3.6, 4.0, 4.4):
+            self.gaze_frame(2, 0, ts)
+        self.assertFalse(self.window.overlays)
+        self.assertIn("没人看屏幕", self.window.status_hint.text())
+        # Looking again covers again.
+        for ts in (4.8, 5.2, 5.65):
+            self.gaze_frame(2, 1, ts)
+        self.assertTrue(self.window.overlays)
+
+    def test_look_mode_with_owner_needs_owner_to_close(self):
+        self.window.owner_features = [np.ones((1, 128), np.float32)]
+        self.start()
+        self.set_mode("gaze")
+        for ts in (0.0, 0.4, 0.8):
+            self.gaze_frame(2, 1, ts)
+        self.assertTrue(self.window.overlays)
+        for ts in (1.2, 1.6, 2.0, 2.4, 2.8):
+            self.analysis(False, False, ts)  # owner not seen
+            self.gaze_frame(1, 0, ts)
+        self.assertTrue(self.window.overlays)
+        for ts in (3.2, 3.6, 4.0, 4.4, 4.8):
+            self.analysis(True, False, ts)
+            self.gaze_frame(2, 0, ts)
+        self.assertFalse(self.window.overlays)
+
+    def test_mode_switch_is_saved_and_synced(self):
+        worker = self.start()
+        self.set_mode("gaze")
+        self.assertEqual(self.window.settings["multi_mode"], "gaze")
+        self.assertEqual(self.window.mode_setting_combo.currentData(), "gaze")
+        # Switch back from the settings page: cover mode as before.
+        combo = self.window.mode_setting_combo
+        combo.setCurrentIndex(combo.findData("cover"))
+        combo.activated.emit(combo.currentIndex())
+        self.assertFalse(worker.gaze_on)
+        self.assertEqual(self.window.mode_combo.currentData(), "cover")
+        self.assertEqual(self.window.settings["multi_mode"], "cover")
+        self.trigger(start=1.0)  # two faces cover right away again
+
+    def test_switch_to_look_mode_mid_scene_does_not_cover(self):
+        self.start()
+        self.frame(2, 0.0)
+        self.set_mode("gaze")
+        self.gaze_frame(2, 0, 0.8)
+        self.gaze_frame(2, 0, 1.6)
+        self.assertFalse(self.window.overlays)
+
+    def test_new_worker_gets_look_mode(self):
+        self.window.set_multi_mode("gaze")
+        worker = self.start()
+        self.assertTrue(worker.gaze_on)
 
     # ---- blackout auto-close when only the owner remains ------------------
     def owner_scene(self, owner_present, count, ts):
