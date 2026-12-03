@@ -2,6 +2,8 @@
 
 Windows 本地摄像头防窥与无感取证工具。全部在本机离线运行，不上传任何画面。
 
+> **这里是 Mac 版分支（2.11）**，Mac 版的使用和打包说明见 [README-mac.md](README-mac.md)。下面是 Windows 版原来的说明；Windows 版在 [`main` 分支](https://github.com/chen256843-arch/roommate-privacy-guard/tree/main)。
+
 主要功能：
 
 - **全屏黑屏提示**：检测到**两张或更多可见人脸**并持续设定时长后，所有屏幕立即变为纯黑，只显示四个大字「注意隐私」，不显示人数或任何画面内容。
