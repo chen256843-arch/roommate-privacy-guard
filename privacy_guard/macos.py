@@ -832,3 +832,163 @@ class GlobalHotKey:
             self._carbon.UnregisterEventHotKey(self._ref)
             self._ref = None
         self.name = "off"
+
+
+# ---- "Someone is using the computer": input, lock state, sleep, login ------
+
+def seconds_since_input() -> float | None:
+    """Seconds since the last keyboard / trackpad / mouse event (no permission
+    needed: it only reads the system idle time, never the keys)."""
+    if not IS_MAC:
+        return None
+    try:
+        import Quartz
+
+        return float(Quartz.CGEventSourceSecondsSinceLastEventType(
+            Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGAnyInputEventType))
+    except Exception:
+        return None
+
+
+def screen_locked() -> bool:
+    """Whether the login window / lock screen is up (nobody can use the Mac)."""
+    if not IS_MAC:
+        return False
+    try:
+        import Quartz
+
+        session = Quartz.CGSessionCopyCurrentDictionary() or {}
+        return bool(session.get("CGSSessionScreenIsLocked", False)) or not bool(
+            session.get("kCGSSessionOnConsoleKey", True))
+    except Exception:
+        return False
+
+
+def sleep_now(runner=None) -> bool:
+    """Put the Mac to sleep right away (``pmset sleepnow``, no admin rights)."""
+    run = runner or (lambda args: subprocess.run(
+        args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False))
+    try:
+        run(["/usr/bin/pmset", "sleepnow"])
+        return True
+    except Exception:
+        return False
+
+
+def _uptime_gap() -> float:
+    """Seconds the Mac has slept since boot.
+
+    ``time.monotonic`` stops while the Mac sleeps, ``CLOCK_MONOTONIC_RAW``
+    keeps counting, and neither moves when the wall clock is changed.
+    """
+    import time
+
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - time.monotonic()
+
+
+class SleepWatcher:
+    """Notice a sleep / wake by polling (call :meth:`woke` every few seconds)."""
+
+    MIN_SLEEP_SECONDS = 5.0
+
+    def __init__(self, gap_fn=None) -> None:
+        self._gap_fn = gap_fn or _uptime_gap
+        self._last = self._gap_fn()
+
+    def woke(self) -> bool:
+        gap = self._gap_fn()
+        slept = gap - self._last >= self.MIN_SLEEP_SECONDS
+        self._last = gap
+        return slept
+
+
+LAUNCH_AGENT_LABEL = "com.roommate.privacyguard.login"
+LOGIN_ARG = "--login"
+
+
+def launch_agent_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
+
+
+def app_bundle_path() -> Path | None:
+    """The running .app bundle, or ``None`` when running from source."""
+    if not getattr(sys, "frozen", False):
+        return None
+    for parent in Path(sys.executable).resolve().parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+# Run by launchd at login and every 30 s (launchd runs a missed interval right
+# after a wake). It only acts when something happened since its last run: a new
+# boot, a new login (loginwindow's pid) or a wake. Then, if Privacy Guard is not
+# already running, it starts it in the background; the app itself decides
+# whether to stay (自启 on, or an intruder lockdown pending) or quit at once.
+# The script reads the same two answers from settings.json first, so nothing
+# is started at all when neither applies (no Dock icon flashing up).
+# An app that is already running is never touched, so a wake never pops its
+# window up.
+_AGENT_SCRIPT = """\
+STAMP={stamp}
+key() {{ /usr/sbin/sysctl -n "$1" 2>/dev/null | /usr/bin/sed -E 's/^. sec = ([0-9]+).*/\\1/'; }}
+now="$(key kern.boottime) $(key kern.waketime) $(/usr/bin/pgrep -x loginwindow | /usr/bin/head -1)"
+[ "$now" = "$(/bin/cat "$STAMP" 2>/dev/null)" ] && exit 0
+/bin/mkdir -p "$(/usr/bin/dirname "$STAMP")" && echo "$now" > "$STAMP"
+get() {{ /usr/bin/plutil -extract "$1" raw -o - {settings} 2>/dev/null; }}
+[ "$(get autostart)" = true ] || {{ [ "$(get lockdown_pending)" = true ] && [ "$(get intruder_enabled)" = true ]; }} || exit 0
+/usr/bin/pgrep -f {process} >/dev/null && exit 0
+exec /usr/bin/open -g -a {bundle} --args {arg}
+"""
+
+
+def _sh_quote(text: str) -> str:
+    return "'" + str(text).replace("'", "'\\''") + "'"
+
+
+def launch_agent_script(bundle: Path, stamp: Path, settings: Path | None = None) -> str:
+    settings = settings or (Path.home() / "PrivacyGuard" / "settings.json")
+    return _AGENT_SCRIPT.format(
+        stamp=_sh_quote(stamp), bundle=_sh_quote(bundle), settings=_sh_quote(settings),
+        process=_sh_quote(f"{Path(bundle).name}/Contents/MacOS/"), arg=LOGIN_ARG)
+
+
+def install_launch_agent(bundle: Path | None = None, path: Path | None = None,
+                         stamp: Path | None = None, settings: Path | None = None) -> bool:
+    """Start Privacy Guard in the background at login and after a wake.
+
+    Used by 开机自启 and by 防动电脑. Returns False when not running as an app.
+    """
+    import plistlib
+
+    bundle = bundle or app_bundle_path()
+    if bundle is None:
+        return False
+    path = path or launch_agent_path()
+    settings = Path(settings) if settings else Path.home() / "PrivacyGuard" / "settings.json"
+    stamp = stamp or settings.with_name(".autostart-stamp")
+    data = {
+        "Label": LAUNCH_AGENT_LABEL,
+        "ProgramArguments": ["/bin/sh", "-c", launch_agent_script(Path(bundle), Path(stamp), settings)],
+        "RunAtLoad": True,
+        "StartInterval": 30,
+        "ProcessType": "Background",
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_file() and plistlib.loads(path.read_bytes()) == data:
+            return True
+        path.write_bytes(plistlib.dumps(data))
+        return True
+    except Exception:
+        return False
+
+
+def remove_launch_agent(path: Path | None = None) -> None:
+    path = path or launch_agent_path()
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass

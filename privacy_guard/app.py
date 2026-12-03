@@ -25,12 +25,18 @@ from PySide6.QtWidgets import (
     QInputDialog, QLineEdit, QMessageBox, QButtonGroup, QColorDialog, QSizeGrip,
 )
 
-from .detection import CameraWorker, OWNER_MATCH_THRESHOLD, NEAR_FACE_PRESETS
+from .detection import CameraWorker, OWNER_MATCH_THRESHOLD, NEAR_FACE_PRESETS, LOOK_HOLD_SECONDS
+
+# What two or more faces do: cover right away, or only record and cover once
+# someone other than you is looking at the screen.
+MULTI_MODES = (("多人就遮挡", "cover"), ("看屏幕才遮挡", "gaze"))
 from .policy import AlertPolicy, HoldTrigger, ArmState
 from .recording import AudioRecorder, ScreenRecorder, grab_screen, save_image
 from . import macos
 from .merge import MergeQueue, find_sessions
 from . import storage
+from . import mailer
+from .intruder import IntruderWatch, IDLE, WAIT_UNLOCK, VERIFY
 
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
 MODEL = ROOT / "assets" / "face_detection_yunet_2023mar.onnx"
@@ -115,6 +121,10 @@ _theme_name = DEFAULT_THEME
 
 
 UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
+
+
+def _no_mail_in_tests(*_args, **_kwargs):
+    raise mailer.MailError("测试环境不发信")
 
 
 def _native_mac() -> bool:
@@ -413,7 +423,8 @@ class Swatch(QAbstractButton):
 class StatusLabel(QLabel):
     """Status text inside a pill; the pill's colour follows the state."""
 
-    TONES = {"监测中": "ok", "多人提醒": "alert", "卫兵取证中": "alert", "监测未启动": "error",
+    TONES = {"监测中": "ok", "多人提醒": "alert", "有人在看屏幕": "alert", "卫兵取证中": "alert",
+             "监测未启动": "error",
              "正在重连": "alert"}
 
     def __init__(self, text, pill, dot):
@@ -883,6 +894,12 @@ class MergeBridge(QObject):
     done = Signal(object, bool)  # MergeResult, manual
 
 
+class MailBridge(QObject):
+    """Carry a finished mail send from its thread back to the GUI thread."""
+
+    done = Signal(bool, str, object)  # sent, message, callback(sent)
+
+
 class RecordingController:
     """Start and stop a single silent recording session (camera, screen, audio).
 
@@ -1012,6 +1029,12 @@ class MainWindow(QMainWindow):
             self.cover_mode = "black"
         self.disguise_image = str(self.settings.get("disguise_image", "") or "")
         self.near_face_ratio = float(self.settings.get("near_face_ratio", 0.0) or 0.0)
+        self.multi_mode = self.settings.get("multi_mode", "cover")
+        if self.multi_mode not in dict((v, t) for t, v in MULTI_MODES):
+            self.multi_mode = "cover"
+        self.last_peek = None  # time someone other than the owner last looked
+        self.latest_peekers = 0
+        self.gaze_action = None
         self.hide_mirroring = bool(self.settings.get("hide_mirroring", True))
         self.hotkey_name = self.settings.get("hotkey", macos.DEFAULT_HOTKEY)
         if self.hotkey_name not in macos.HOTKEYS:
@@ -1034,6 +1057,34 @@ class MainWindow(QMainWindow):
         self._manual_results = []
         self._auto_closed = False
         self.owner_features = storage.load_owner()
+        # 防动电脑: mail evidence and sleep when someone else uses the Mac.
+        self.intruder_enabled = bool(self.settings.get("intruder_enabled", False)) and bool(self.owner_features)
+        self.mail_to = str(self.settings.get("mail_to", "") or "")
+        self.mail_from = str(self.settings.get("mail_from", "") or "")
+        self.smtp_host = str(self.settings.get("smtp_host", "") or "")
+        self.smtp_port = int(self.settings.get("smtp_port", 0) or 0)
+        self.autostart = bool(self.settings.get("autostart", False))
+        self.auto_monitor = bool(self.settings.get("auto_monitor", False))
+        self.lockdown_pending = bool(self.settings.get("lockdown_pending", False))
+        self.lockdown_sleeps = int(self.settings.get("lockdown_sleeps", 0) or 0)
+        self.intruder = IntruderWatch()
+        self._intruding = False  # evidence / mail / sleep in progress
+        self._evidence = {}  # camera path -> (files, done) while waiting for the photo
+        self._unlock_mail_due = False
+        self._mail_password = None  # cached after the first keychain read
+        self.mail_note = ""
+        self.mail_bridge = MailBridge()
+        self.mail_bridge.done.connect(self.on_mail_done)
+        native = _native_mac()
+        self.input_age_fn = macos.seconds_since_input if native else (lambda: None)
+        self.locked_fn = macos.screen_locked if native else (lambda: False)
+        self.sleep_fn = macos.sleep_now if native else None  # tests set a fake
+        self.keychain = mailer if native else None  # tests set a fake
+        self.login_agent = macos if native else None  # never touch LaunchAgents in tests
+        self._quiet_until = 0.0  # see quiet_start
+        self.send_fn = mailer.send if native else _no_mail_in_tests
+        self.outbox_flush_fn = mailer.flush_outbox if native else None
+        self.sleep_watcher = macos.SleepWatcher()
         self.owner_present = None
         self.manual_recording = False
         self.enrolling = False
@@ -1094,7 +1145,7 @@ class MainWindow(QMainWindow):
             side.addWidget(label("●  便携模式", "eyebrow"))
             side.addWidget(label("数据保存在程序目录的\ndata 文件夹", "small", True))
         side.addSpacing(6)
-        side.addWidget(label("v2.11 Mac", "small"))
+        side.addWidget(label("v2.14 Mac", "small"))
         shell.addWidget(sidebar)
         self.pages = QStackedWidget()
         shell.addWidget(self.pages, 1)
@@ -1109,6 +1160,7 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _=False, i=index: self.navigate(i))
         self.status_label.listener = lambda _text: self.sync_mini()
         self.build_tray()
+        QApplication.instance().applicationStateChanged.connect(self.on_app_state)
         app = QApplication.instance()
         app.screenAdded.connect(self.on_screen_added)
         app.screenRemoved.connect(self.on_screen_removed)
@@ -1126,6 +1178,12 @@ class MainWindow(QMainWindow):
         self.enroll_timer = QTimer(self)
         self.enroll_timer.setSingleShot(True)
         self.enroll_timer.timeout.connect(lambda: self.finish_enroll())
+        # Sleep / wake, lock screen and the mail outbox, every 2 s.
+        self.system_timer = QTimer(self)
+        self.system_timer.setInterval(2000)
+        self.system_timer.timeout.connect(self.poll_system)
+        self.system_timer.start()
+        self._last_flush = 0.0
         self.refresh_security_ui()
 
     def navigate(self, index):
@@ -1174,7 +1232,7 @@ class MainWindow(QMainWindow):
         self.mini_button.setToolTip("缩成一个浮在最上面的小预览窗，可以边看视频边看状态")
         self.mini_button.clicked.connect(self.enter_mini_mode)
         self.tray_button = QPushButton("收起")
-        self.tray_button.setToolTip("收起到屏幕顶部菜单栏，继续在后台监测")
+        self.tray_button.setToolTip("收起窗口，继续在后台监测。点程序坞里的图标、再打开一次本程序，或点菜单栏图标都能叫回来")
         self.tray_button.clicked.connect(self.hide_to_tray)
         for button in (self.manual_rec_toggle, self.snap_button, self.test_button,
                        self.mini_button, self.tray_button):
@@ -1245,6 +1303,22 @@ class MainWindow(QMainWindow):
         self.rearm_button.setObjectName("chip")
         self.rearm_button.clicked.connect(self.manual_arm)
         bar.addWidget(self.rearm_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        bar.addWidget(vdivider())
+        mode_text = QVBoxLayout()
+        mode_text.setSpacing(3)
+        mode_text.addWidget(label("多人时", "rowtitle"))
+        self.mode_combo = QComboBox()
+        for text, value in MULTI_MODES:
+            self.mode_combo.addItem(text, value)
+        self.mode_combo.setToolTip(
+            "多人就遮挡：两张人脸就黑屏。\n"
+            "看屏幕才遮挡：两个人时只录像（按录像设置），除你之外有人看屏幕才黑屏；"
+            "预览里在看屏幕的人脸下方有红色眼睛标记。")
+        self.mode_combo.activated.connect(
+            lambda *_: self.set_multi_mode(self.mode_combo.currentData()))
+        mode_text.addWidget(self.mode_combo)
+        bar.addLayout(mode_text)
 
         bar.addWidget(vdivider())
         guard_text = QVBoxLayout()
@@ -1376,7 +1450,14 @@ class MainWindow(QMainWindow):
         for index in range(self.duration_combo.count()):
             if abs(self.duration_combo.itemData(index) - target) < 1e-6:
                 self.duration_combo.setCurrentIndex(index)
-        self._row(rows, "多人持续多久后提示", "两张及以上人脸持续这么久才黑屏", self.duration_combo)
+        self.mode_setting_combo = self._combo(
+            list(MULTI_MODES),
+            lambda *_: self.set_multi_mode(self.mode_setting_combo.currentData()))
+        self._row(rows, "多人时",
+                  "看屏幕才遮挡：两个人时只录像，除你之外有人看屏幕才黑屏（主界面底部也能随时切换）",
+                  self.mode_setting_combo)
+        self._row(rows, "多人持续多久后提示",
+                  "两张及以上人脸（看屏幕模式下是有人看屏幕）持续这么久才遮挡", self.duration_combo)
         self.confidence = self._spin(
             float(self.settings.get("confidence", 0.80)), 0.60, 0.95, 0.05, 2, self.on_confidence_changed)
         self.confidence.setToolTip("数值越高，误报越少，也可能漏检。默认 0.80。")
@@ -1473,6 +1554,46 @@ class MainWindow(QMainWindow):
         self.snap_status = label("本次尚未抓拍", "small", True)
         self._row(rows, "本次抓拍", hint_label=self.snap_status)
 
+        # --- someone else using the Mac ---
+        rows = self._section(
+            box, "防动电脑",
+            "确定不是你的人在用键盘或触控板约 4 秒：先截屏和拍照发到你的邮箱，再让电脑休眠。"
+            "全程没有任何提示。再打开电脑时会先发一封邮件，20 秒内认出是你就照常使用，否则再次休眠。")
+        self.intruder_toggle = Switch()
+        self.intruder_toggle.clicked.connect(self.on_intruder_toggled)
+        self._row(rows, "有人动电脑时发邮件并休眠",
+                  "只认正脸认出来的陌生人；侧脸、看不清、你也在的时候都不算，不会把你自己关掉。"
+                  "打开后，重启或唤醒时如果隐私卫士没在运行，处在「动过电脑」状态就会在后台把它启动起来"
+                  "（和「开机自动启动」共用一个启动项）",
+                  self.intruder_toggle)
+        self.mail_to_edit = QLineEdit(self.mail_to)
+        self.mail_to_edit.setPlaceholderText("你的邮箱")
+        self.mail_to_edit.setFixedWidth(240)
+        self.mail_to_edit.editingFinished.connect(self.on_mail_fields_changed)
+        self._row(rows, "收件邮箱", "照片和截屏发到这里", self.mail_to_edit)
+        self.mail_from_edit = QLineEdit(self.mail_from)
+        self.mail_from_edit.setPlaceholderText("例如 123456@qq.com")
+        self.mail_from_edit.setFixedWidth(240)
+        self.mail_from_edit.editingFinished.connect(self.on_mail_fields_changed)
+        self._row(rows, "发件邮箱",
+                  "用来发信的邮箱，可以和收件邮箱相同；国内建议 QQ 或 163 邮箱（Gmail 要开代理才发得出去）",
+                  self.mail_from_edit)
+        mail_buttons = QWidget()
+        mail_line = QHBoxLayout(mail_buttons)
+        mail_line.setContentsMargins(0, 0, 0, 0)
+        mail_line.setSpacing(8)
+        code_button = QPushButton("设置授权码…")
+        code_button.clicked.connect(self.set_mail_password)
+        test_button = QPushButton("发测试邮件")
+        test_button.clicked.connect(self.send_test_mail)
+        self.release_button = QPushButton("解除")
+        self.release_button.setToolTip("结束「动过电脑」状态（设置了二级密码时要输入）")
+        self.release_button.clicked.connect(self.release_lockdown)
+        for button in (code_button, test_button, self.release_button):
+            mail_line.addWidget(button)
+        self.mail_status = label("", "small", True)
+        self._row(rows, "授权码和状态", control=mail_buttons, hint_label=self.mail_status)
+
         # --- save locations ---
         self.reveal_button = QPushButton("显示路径")
         self.reveal_button.setObjectName("link")
@@ -1501,6 +1622,20 @@ class MainWindow(QMainWindow):
         rows.addWidget(self.paths_status)
 
         # --- security ---
+        rows = self._section(box, "启动")
+        self.autostart_toggle = Switch()
+        self.autostart_toggle.setChecked(self.autostart)
+        self.autostart_toggle.clicked.connect(self.on_autostart_toggled)
+        self._row(rows, "开机自动启动",
+                  "登录后在后台启动（不弹窗口，点程序坞图标打开）；电脑休眠唤醒时如果隐私卫士没在运行，也会启动它",
+                  self.autostart_toggle)
+        self.auto_monitor_toggle = Switch()
+        self.auto_monitor_toggle.setChecked(self.auto_monitor)
+        self.auto_monitor_toggle.clicked.connect(self.on_auto_monitor_toggled)
+        self._row(rows, "打开软件就开始监测",
+                  "启动后自动连接摄像头开始监测，不用再点「开始监测」（摄像头灯会亮）",
+                  self.auto_monitor_toggle)
+
         rows = self._section(box, "安全", "应用内保护，无法阻止直接访问磁盘文件的人；忘记密码需删除设置文件重置。")
         self.pw_status = label("", "small", True)
         self.pw_button = QPushButton("设置二级密码")
@@ -1597,8 +1732,11 @@ class MainWindow(QMainWindow):
             ("07  录像何时停止", "两人录像在人数少于两人持续设定秒数后停止，卫兵录像在独自陌生人消失持续设定秒数后停止，手动录像需再次点击（或设定自动停止时间）。可设「单段最长录像」在超时后自动分段，避免单个文件过大。以上均在「录像与设置」页调节。"),
             ("08  保存位置", "录像与抓拍分开存放，均可在「录像与设置」页更改，两个文件夹必须不同。默认位于用户目录下 PrivacyGuard\\recordings 与 PrivacyGuard\\snapshots。"),
             ("09  二级密码与一键清理", "在「录像与设置」页可设置二级密码。设置后：更改/查看保存路径、打开文件夹、重新录入本人、关闭卫兵模式都需要密码；路径正常状态下隐藏，点「显示路径」并验证后才显示。「一键清理」会永久删除全部录像与截图，需要密码＋人脸验证（须先开始监测、已录入本人）。此为应用内保护，不能阻止直接访问磁盘文件的人。"),
-            ("10  后台与退出", "点击「收起到菜单栏」可继续后台运行。点屏幕顶部菜单栏里的隐私卫士图标可恢复窗口、停止监测或退出。"),
+            ("10  后台与退出", "点「收起」可继续后台运行。要叫回窗口：点程序坞里的隐私卫士图标、再打开一次本程序，或点屏幕顶部菜单栏里的隐私卫士图标（菜单里还能停止监测或退出）。有刘海的 Mac 或装了 Ice / Bartender 时，菜单栏图标可能被藏起来，用程序坞图标就行。"),
             ("11  一键遮挡与伪装", "在任何程序里按快捷键（默认 ⌃⌘B）立刻遮挡屏幕，再按一次或按任意键恢复，不开监测也能用。「录像与设置」里可把遮挡方式改成「伪装画面」：显示一页学习资料（或你自己选的截图），看起来像在学习；还可以设置遮挡时静音、收起 iPhone 镜像，以及只算靠近的人脸（太远的人不触发）。"),
+            ("12  看屏幕才遮挡", "主界面底部「多人时」可在「多人就遮挡」和「看屏幕才遮挡」之间随时切换（菜单栏图标里也能切）。看屏幕才遮挡：两个人时只录像，除你之外有人看屏幕（按头的朝向和眼珠位置判断，视线离摄像头约 18° 以内）持续设定时长才遮挡；疑罪从有：看不清眼睛、拿不准的都当在看，只有头明显转开或低头才不算。那人不看了约 1.5 秒自动关闭，再看再遮挡。预览里在看屏幕的人脸下方有红色眼睛标记。录入过面孔按人脸认你，否则把离屏幕最近的那个人当成你。"),
+            ("13  防动电脑", "在「录像与设置 → 防动电脑」填好收件邮箱、发件邮箱并设置授权码后打开开关（需已录入本人面孔）。确定不是你的人在用键盘或触控板约 4 秒，会先截屏和拍照、悄悄发邮件给你，再让电脑休眠，全程没有任何提示。之后再打开电脑，会先发一封「电脑被打开了」的邮件，20 秒内认出是你就照常使用，否则再次休眠；连续 3 次没认出你就停止自动休眠（防止光线不好把你自己锁在外面）。邮件发不出去会存着，联网后自动补发。"),
+            ("14  开机自启与自动监测", "「录像与设置 → 启动」里有两个开关，默认都关：开机自动启动（登录后在后台启动，不弹窗口，点程序坞图标打开；电脑休眠唤醒时如果隐私卫士没在运行也会启动它）；打开软件就开始监测（启动后自动连接摄像头）。两个一起开，就是开机和唤醒后自动开始监测。"),
             ("隐私与边界", "使用 OpenCV Zoo 的 YuNet 检测与 SFace 识别，全部在本机离线运行。本人面孔仅保存为本地特征向量，不保存原图，不上传。录音会录下他人声音，请遵守当地关于录音的法律规定。侧脸、口罩、遮挡、暗光可能漏检或影响识别；软件提供隐私辅助，不能保证阻止窥视。"),
         ]:
             section = card()
@@ -1651,6 +1789,11 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("显示主窗口", self.restore)
         menu.addAction("小窗模式", self.enter_mini_mode)
+        self.gaze_action = menu.addAction("有人看屏幕才遮挡")
+        self.gaze_action.setCheckable(True)
+        self.gaze_action.setChecked(self.multi_mode == "gaze")
+        self.gaze_action.triggered.connect(
+            lambda on: self.set_multi_mode("gaze" if on else "cover"))
         menu.addAction("停止监测", self.stop_monitoring)
         menu.addSeparator()
         menu.addAction("退出", self.close)
@@ -1661,6 +1804,29 @@ class MainWindow(QMainWindow):
     def hide_to_tray(self):
         if self.tray:
             self.hide()
+
+    def quiet_start(self, seconds=5.0):
+        """Started in the background: ignore start-up activation for a moment."""
+        self._quiet_until = time.monotonic() + seconds
+
+    def on_app_state(self, state):
+        """Dock icon clicked or the app opened again: bring the window back.
+
+        macOS reports a reopen (Dock click, double-clicking the app, Spotlight)
+        as the app becoming active, even when it already is. The menu bar icon
+        can be hidden behind the notch or by a menu bar manager (Ice,
+        Bartender), so this is the way back from 收起. Mini mode, a cover and
+        quitting are left alone.
+        """
+        if state != Qt.ApplicationState.ApplicationActive:
+            return
+        if time.monotonic() < self._quiet_until:
+            return  # started at login / wake: macOS activating the new app is not a Dock click
+        if getattr(self, "closing", False) or self.overlays or self.mini_showing():
+            return
+        if self.isVisible() and not self.isMinimized():
+            return
+        self.restore()
 
     def restore(self):
         if self.mini_showing():
@@ -1724,6 +1890,16 @@ class MainWindow(QMainWindow):
             "auto_close_owner": bool(self.auto_close_owner),
             "mute_on_blackout": bool(self.mute_on_blackout),
             "cover_mode": self.cover_mode,
+            "multi_mode": self.multi_mode,
+            "intruder_enabled": bool(self.intruder_enabled),
+            "autostart": bool(self.autostart),
+            "auto_monitor": bool(self.auto_monitor),
+            "mail_to": self.mail_to,
+            "mail_from": self.mail_from,
+            "smtp_host": self.smtp_host,
+            "smtp_port": int(self.smtp_port),
+            "lockdown_pending": bool(self.lockdown_pending),
+            "lockdown_sleeps": int(self.lockdown_sleeps),
             "disguise_image": self.disguise_image,
             "near_face_ratio": float(self.near_face_ratio),
             "hide_mirroring": bool(self.hide_mirroring),
@@ -1764,8 +1940,12 @@ class MainWindow(QMainWindow):
         self.worker = CameraWorker(
             int(self.camera_combo.currentData()), MODEL, self.confidence.value(), recognizer_path
         )
-        self.worker.set_guard(self.guard_enabled, self.owner_features, OWNER_MATCH_THRESHOLD)
+        self.worker.set_guard(self.recognition_wanted(), self.owner_features, OWNER_MATCH_THRESHOLD)
         self.worker.set_min_face_ratio(self.near_face_ratio)
+        self.last_peek = None
+        self.latest_peekers = 0
+        self.worker.set_gaze(self.multi_mode == "gaze")
+        self.worker.gaze.connect(self.on_gaze)
         self.worker.opened.connect(self.on_opened)
         self.worker.frame_ready.connect(self.on_frame)
         self.worker.analysis.connect(self.on_analysis)
@@ -1802,26 +1982,86 @@ class MainWindow(QMainWindow):
         setter = getattr(self.worker, "set_preview", None)
         if setter is not None:
             setter(self.preview_on_screen())
-        should_alert = self.policy.update(count, timestamp)
+        if self.intruder.phase == VERIFY and not self._intruding:
+            if self._unlock_mail_due:
+                self._unlock_mail_due = False
+                self.capture_and_mail("电脑被打开了",
+                                      "上次有人动过电脑后自动休眠了，现在电脑又被打开。"
+                                      f"如果 {int(self.intruder.grace)} 秒内认出是你，就不会再休眠。")
+            if self.intruder.frame(timestamp):
+                self.lockdown_grace_over()
+        gaze_mode = self.multi_mode == "gaze"
+        peeking = gaze_mode and self.peeking_at(timestamp)
+        # Look mode: only "someone else is looking" counts as an incident.
+        incident_count = (2 if peeking else min(count, 1)) if gaze_mode else count
+        should_alert = self.policy.update(incident_count, timestamp)
         if should_alert:
             if self.snapshot_2p:
                 # Before the blackout opens, so the screenshot shows the real screen.
-                self.take_snapshot("多人")
+                self.take_snapshot("偷看" if gaze_mode else "多人")
             if self.arm.armed:
                 self.show_alert(count)
             else:
                 # Disarmed or snoozed: acknowledge silently, no blackout shown.
                 self.policy.dismiss()
-        elif self.overlays and not self.overlay_is_test and self.auto_close_owner and self.owner_features:
-            # The other person left and the one at the screen is the owner:
-            # close the blackout once that holds steadily.
-            owner_alone = count == 1 and self.owner_present is True
-            if self.owner_clear_trigger.update(owner_alone, timestamp):
+        elif (self.overlays and not self.overlay_is_test and self.auto_close_owner
+              and (self.owner_features or gaze_mode)):
+            if gaze_mode:
+                # Nobody else is looking any more (and you are still there).
+                safe = not peeking and (self.owner_present is True
+                                        if self.owner_features else count >= 1)
+            else:
+                # The other person left and the one at the screen is the owner.
+                safe = count == 1 and self.owner_present is True
+            # Close the blackout once that holds steadily.
+            if self.owner_clear_trigger.update(safe, timestamp):
                 self.auto_close_blackout()
         if self.auto_record_2p:
             self.record_2p_trigger.update(count >= 2, timestamp)
         self.update_recording()
         self.refresh_status_text()
+
+    def on_gaze(self, peekers, lookers, timestamp):
+        """Worker report for one frame (sent just before its ``frame_ready``)."""
+        if not self.active or time.monotonic() - timestamp > 1.0:
+            return
+        self.latest_peekers = int(peekers)
+        if peekers > 0:
+            self.last_peek = timestamp
+
+    def peeking_at(self, timestamp):
+        """Someone other than the owner looked at the screen just now."""
+        return (self.last_peek is not None
+                and 0.0 <= timestamp - self.last_peek <= LOOK_HOLD_SECONDS)
+
+    def set_multi_mode(self, mode):
+        """Switch what two or more faces do; works while monitoring."""
+        if mode not in ("cover", "gaze"):
+            return
+        changed = mode != self.multi_mode
+        self.multi_mode = mode
+        if self.worker is not None:
+            setter = getattr(self.worker, "set_gaze", None)
+            if setter is not None:
+                setter(mode == "gaze")
+        if changed:
+            self.last_peek = None
+            self.latest_peekers = 0
+            self.owner_clear_trigger.reset()
+            if not self.overlays:
+                # Count the current scene afresh under the new rule.
+                self.policy.reset()
+        self.save_current_settings()
+        self.refresh_multi_mode_ui()
+        self.refresh_arm_status()
+        self.refresh_status_text()
+
+    def refresh_multi_mode_ui(self):
+        for combo in (getattr(self, "mode_combo", None), getattr(self, "mode_setting_combo", None)):
+            if combo is not None:
+                combo.setCurrentIndex(max(0, combo.findData(self.multi_mode)))
+        if self.gaze_action is not None:
+            self.gaze_action.setChecked(self.multi_mode == "gaze")
 
     def preview_on_screen(self):
         """Is the live preview visible to anyone right now?"""
@@ -1839,6 +2079,11 @@ class MainWindow(QMainWindow):
         if not self.active or time.monotonic() - timestamp > 1.0:
             return
         self.owner_present = owner_present
+        if self.intruder_enabled and self.owner_features and not self._intruding:
+            if self.intruder.phase == VERIFY and owner_present is True:
+                self.end_lockdown()  # it's you: one sure match is enough
+            elif self.intruder.check(owner_present, stranger_alone, self.input_age_fn(), timestamp):
+                self.intrude("有人在用你的电脑", "检测到不是你的人正在用键盘或触控板。")
         if self.guard_enabled:
             was_active = self.guard_trigger.active
             self.guard_trigger.update(bool(stranger_alone), timestamp)
@@ -1853,6 +2098,11 @@ class MainWindow(QMainWindow):
         self.dismiss_alert(mark_incident=True)
         self.owner_clear_trigger.reset()
         self._auto_closed = True
+        if self.multi_mode == "gaze":
+            # Nobody is looking now, so the next look is a new incident: cover
+            # again as soon as it holds, not only after 3 s of looking away.
+            self.policy.reset()
+            self.last_peek = None
 
     @staticmethod
     def enroll_bucket(yaw):
@@ -2227,6 +2477,10 @@ class MainWindow(QMainWindow):
             self.snap_status.setText("未抓拍：截屏失败，请重试。")
 
     def on_snapshot_saved(self, path, ok):
+        waiting = self._evidence.pop(Path(path), None)
+        if waiting is not None:
+            files, done = waiting
+            done(([Path(path)] if ok else []) + files)
         if not ok:
             self.snap_status.setText("摄像头照片保存失败，请检查抓拍文件夹是否可写。")
 
@@ -2701,7 +2955,7 @@ class MainWindow(QMainWindow):
             self.owner_features = self.enroll_samples[-ENROLL_TARGET:]
             storage.save_owner(self.owner_features)
             if self.worker is not None:
-                self.worker.set_guard(self.guard_enabled, self.owner_features, OWNER_MATCH_THRESHOLD)
+                self.worker.set_guard(self.recognition_wanted(), self.owner_features, OWNER_MATCH_THRESHOLD)
             text = f"本人面孔已录入（{len(self.owner_features)} 张特征，其中侧脸 {sides} 张）。"
             missing = [name for key, name, count in ENROLL_PLAN[1:] if len(buckets.get(key, [])) < count]
             if missing:
@@ -2727,19 +2981,312 @@ class MainWindow(QMainWindow):
                 return
         self.guard_enabled = want
         if self.worker is not None:
-            self.worker.set_guard(want, self.owner_features, OWNER_MATCH_THRESHOLD)
+            self.worker.set_guard(self.recognition_wanted(), self.owner_features, OWNER_MATCH_THRESHOLD)
         if not want:
             self.guard_trigger.reset()
             self.update_recording()
         self.save_current_settings()
         self.refresh_security_ui()
 
+    # ---- 防动电脑: mail evidence and sleep ----------------------------------
+    def recognition_wanted(self):
+        """Owner recognition runs for guard mode and for 防动电脑."""
+        return bool(self.guard_enabled or self.intruder_enabled)
+
+    def mail_ready(self):
+        return mailer.valid_address(self.mail_to) and mailer.valid_address(self.mail_from)
+
+    def mail_password(self):
+        if self._mail_password is None and self.keychain is not None and self.mail_from:
+            try:
+                self._mail_password = self.keychain.load_password(self.mail_from) or None
+            except Exception:
+                self._mail_password = None
+        return self._mail_password or ""
+
+    def outbox_dir(self):
+        return storage.DATA_DIR / "outbox"
+
+    def capture_evidence(self, reason, done):
+        """Screenshot now, camera photo from the next frame; ``done(files)``.
+
+        Never asks for anything: no screen permission means no screenshot.
+        """
+        camera_path, screen_path = storage.snapshot_paths(reason, self.snapshots_base())
+        files = []
+        try:
+            image = (self.screen_grab_fn or grab_screen)()
+        except Exception:
+            image = None
+        if image is not None:
+            try:
+                if save_image(screen_path, image, "SCREEN"):
+                    files.append(screen_path)
+            except Exception:
+                pass
+        if self.worker is not None and self.active:
+            key = Path(camera_path)
+            self._evidence[key] = (files, done)
+            self.worker.request_snapshot(camera_path, "CAM")
+
+            def give_up():
+                if self._evidence.pop(key, None) is not None:
+                    done(files)  # no photo in 3 s: mail what we have
+            QTimer.singleShot(3000, give_up)
+        else:
+            done(files)
+
+    def send_mail(self, subject, body, files, then=None, queue=True):
+        """Send in the background; failures go to the outbox. No UI at all."""
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not self.mail_ready():
+            self.mail_bridge.done.emit(False, "没有设置邮箱，这封没发", then)
+            return
+        message = mailer.build_message(
+            self.mail_from, self.mail_to, f"隐私卫士：{subject}（{stamp}）",
+            f"{body}\n\n时间：{stamp}\n附件：摄像头照片和截屏（有权限时）。\n\n—— 隐私卫士自动发送", files)
+        password, host, port, outbox = self.mail_password(), self.smtp_host, self.smtp_port, self.outbox_dir()
+        sender, send = self.mail_from, self.send_fn
+
+        def job():
+            try:
+                send(message, sender, password, host, port)
+                self.mail_bridge.done.emit(True, "", then)
+            except Exception as exc:
+                note = str(exc) or type(exc).__name__
+                if queue:
+                    try:
+                        mailer.queue_message(message, outbox)
+                        note += "（已存着，联网后自动补发）"
+                    except Exception:
+                        pass
+                self.mail_bridge.done.emit(False, note, then)
+        threading.Thread(target=job, name="mail-sender", daemon=True).start()
+
+    def on_mail_done(self, sent, message, then):
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.mail_note = f"{stamp} 邮件已发出" if sent else f"{stamp} 没发出去：{message}"
+        self.refresh_mail_status()
+        if then is not None:
+            then(sent)
+
+    def capture_and_mail(self, subject, body, then=None):
+        self.capture_evidence(subject, lambda files: self.send_mail(subject, body, files, then))
+
+    def intrude(self, subject, body, count_sleep=False):
+        """Someone else is using the Mac: evidence by mail, then sleep."""
+        if self._intruding:
+            return
+        self._intruding = True
+        self.lockdown_pending = True
+        if count_sleep:
+            self.lockdown_sleeps += 1
+        self.save_current_settings()  # survives a reboot
+        done = {"slept": False}
+
+        def go(_sent=None):
+            if not done["slept"]:
+                done["slept"] = True
+                self.go_to_sleep()
+        # Sleep after the mail, or after 25 s whatever happens.
+        QTimer.singleShot(25000, go)
+        self.capture_and_mail(subject, body + "\n电脑马上自动休眠。", go)
+
+    def go_to_sleep(self):
+        # Guard / two-person recording must not start again in the second
+        # before the Mac is asleep; close the files properly first.
+        self.guard_trigger.reset()
+        self.record_2p_trigger.reset()
+        self.rec.stop()
+        self.wait_io()
+        self._intruding = False
+        self.intruder.wait_unlock()
+        self.refresh_mail_status()
+        if self.sleep_fn is not None:
+            self.sleep_fn()
+
+    def lockdown_grace_over(self):
+        """Opened again and you were not recognized in time."""
+        if self.lockdown_sleeps >= self.intruder.max_sleeps:
+            sleeps = self.lockdown_sleeps
+            self.end_lockdown()
+            self.send_mail("已停止自动休眠",
+                           f"电脑连续 {sleeps} 次打开都没认出是你，为了不把你自己锁在外面，"
+                           "已停止自动休眠。如果不是你在用，请尽快处理。", [])
+            return
+        self.intrude("打开电脑的不是你",
+                     f"电脑打开后 {int(self.intruder.grace)} 秒内没认出是你。", count_sleep=True)
+
+    def end_lockdown(self):
+        self.lockdown_pending = False
+        self.lockdown_sleeps = 0
+        self._unlock_mail_due = False
+        self.intruder.finish()
+        self.save_current_settings()
+        self.refresh_mail_status()
+
+    def resume_lockdown(self, already_woke=False):
+        """Lockdown still on (after a wake or a relaunch): watch for the next opening."""
+        if not (self.lockdown_pending and self.intruder_enabled and self.owner_features):
+            return False
+        if self.intruder.phase == IDLE:
+            self.intruder.wait_unlock(already_woke)
+        if not self.active and self.worker is None and not self.reconnecting:
+            self.start_monitoring()
+        return True
+
+    def poll_system(self):
+        woke = self.sleep_watcher.woke()
+        if woke:
+            self.resume_lockdown(already_woke=True)
+        if self.intruder.phase == WAIT_UNLOCK:
+            if self.intruder.poll(woke, bool(self.locked_fn())):
+                self._unlock_mail_due = True
+                QTimer.singleShot(10000, self._unlock_mail_fallback)
+        now = time.monotonic()
+        if (woke or now - self._last_flush > 60) and self.mail_ready():
+            self._last_flush = now
+            if mailer.outbox_count(self.outbox_dir()):
+                self.flush_outbox()
+
+    def _unlock_mail_fallback(self):
+        """No camera frame 10 s after the opening: mail the screenshot anyway."""
+        if self._unlock_mail_due and self.intruder.phase == VERIFY:
+            self._unlock_mail_due = False
+            self.capture_and_mail("电脑被打开了", "上次有人动过电脑后自动休眠了，现在电脑又被打开（摄像头还没就绪）。")
+
+    def flush_outbox(self):
+        flush = self.outbox_flush_fn
+        if flush is None:
+            return
+        args = (self.outbox_dir(), self.mail_from, self.mail_password(), self.smtp_host, self.smtp_port)
+        threading.Thread(target=lambda: flush(*args), name="mail-outbox", daemon=True).start()
+
+    # ---- 防动电脑 settings UI ----------------------------------------------
+    def on_intruder_toggled(self):
+        want = self.intruder_toggle.isChecked()
+        if want and not self.owner_features:
+            self.intruder_toggle.setChecked(False)
+            self.mail_status.setText("请先在主界面「录入本人面孔」，再打开这个功能。")
+            return
+        if not want and self.intruder_enabled and self.has_password():
+            if not self.require_password("关闭防动电脑 · 请输入二级密码"):
+                self.intruder_toggle.setChecked(True)
+                return
+        self.intruder_enabled = want
+        self.sync_login_agent()
+        if not want:
+            if self.lockdown_pending:
+                self.end_lockdown()
+        if self.worker is not None:
+            self.worker.set_guard(self.recognition_wanted(), self.owner_features, OWNER_MATCH_THRESHOLD)
+        self.intruder.trigger.reset()
+        self.save_current_settings()
+        self.refresh_mail_status()
+
+    # ---- start-up options ---------------------------------------------------
+    def sync_login_agent(self):
+        """One login / wake item serves 开机自启 and 防动电脑; none when both are off."""
+        if self.login_agent is None:
+            return
+        if self.autostart or self.intruder_enabled:
+            self.login_agent.install_launch_agent(settings=storage.SETTINGS_FILE)
+        else:
+            self.login_agent.remove_launch_agent()
+
+    def on_autostart_toggled(self):
+        self.autostart = self.autostart_toggle.isChecked()
+        self.sync_login_agent()
+        self.save_current_settings()
+
+    def on_auto_monitor_toggled(self):
+        self.auto_monitor = self.auto_monitor_toggle.isChecked()
+        self.save_current_settings()
+
+    def launched(self, at_login=False):
+        """After start-up: 自动开始监测, and pick up a pending lockdown."""
+        # Keep the login / wake item in step with this version and app location.
+        self.sync_login_agent()
+        if self.intruder_enabled and self.mail_from:
+            self.mail_password()
+        if self.resume_lockdown(already_woke=True):
+            return  # starts monitoring itself
+        if self.auto_monitor and self.worker is None and not self.active:
+            self.start_monitoring()
+
+    def on_mail_fields_changed(self):
+        sender = self.mail_from_edit.text().strip()
+        if sender != self.mail_from:
+            self._mail_password = None  # another account: read its code again
+        self.mail_to = self.mail_to_edit.text().strip()
+        self.mail_from = sender
+        self.save_current_settings()
+        self.refresh_mail_status()
+
+    def set_mail_password(self):
+        self.on_mail_fields_changed()
+        if not mailer.valid_address(self.mail_from):
+            self.mail_status.setText("先填好发件邮箱，再设置授权码。")
+            return
+        code, ok = QInputDialog.getText(
+            self, "邮箱授权码",
+            f"{self.mail_from} 的 SMTP 授权码（不是登录密码；QQ/163 邮箱在网页版"
+            "「设置 → 账户 → POP3/SMTP 服务」里开启后生成，Gmail 叫「应用专用密码」）：",
+            QLineEdit.EchoMode.Password)
+        if not ok or not code.strip():
+            return
+        code = code.strip().replace(" ", "") if " " in code.strip() and len(code.strip()) == 19 else code.strip()
+        if self.keychain is None or not self.keychain.save_password(self.mail_from, code):
+            self.mail_status.setText("授权码没存进钥匙串（只能是字母、数字和符号）。")
+            return
+        self._mail_password = code
+        self.mail_note = "授权码已存进钥匙串"
+        self.refresh_mail_status()
+
+    def send_test_mail(self):
+        self.on_mail_fields_changed()
+        if not self.mail_ready():
+            self.mail_status.setText("先填好收件邮箱和发件邮箱。")
+            return
+        self.mail_note = "正在发送测试邮件…"
+        self.refresh_mail_status()
+        self.send_mail("测试邮件", "这是一封测试邮件。以后有人动你的电脑时，会这样把照片和截屏发给你。", [],
+                       queue=False)
+
+    def release_lockdown(self):
+        if self.has_password() and not self.require_password("解除防动电脑的休眠状态 · 请输入二级密码"):
+            return
+        self.end_lockdown()
+
+    def refresh_mail_status(self):
+        if not hasattr(self, "mail_status"):
+            return
+        server = mailer.smtp_server(self.mail_from, self.smtp_host, self.smtp_port) if self.mail_from else None
+        parts = []
+        if not self.owner_features:
+            parts.append("需先录入本人面孔")
+        if not self.mail_ready():
+            parts.append("还没填好邮箱（不发邮件也会休眠）")
+        elif server:
+            parts.append(f"发件服务器 {server[0]}:{server[1]}")
+        if self.lockdown_pending:
+            parts.append("· 现在处于「动过电脑」状态：下次打开电脑要先认出你")
+        if self.mail_note:
+            parts.append("· " + self.mail_note)
+        waiting = mailer.outbox_count(self.outbox_dir())
+        if waiting:
+            parts.append(f"· 有 {waiting} 封待补发")
+        self.mail_status.setText("  ".join(parts))
+        self.release_button.setVisible(self.lockdown_pending)
+        self.intruder_toggle.setChecked(self.intruder_enabled)
+
     # ---- status refresh ---------------------------------------------------
     def refresh_arm_status(self):
         if not hasattr(self, "arm_label"):
             return
         if self.arm.state == ArmState.ARMED:
-            self.arm_label.setText("布防中 · 多人将触发黑屏")
+            self.arm_label.setText("布防中 · 有人看屏幕才遮挡" if self.multi_mode == "gaze"
+                                   else "布防中 · 多人将触发黑屏")
             self.rearm_button.setEnabled(False)
         elif self.arm.state == ArmState.DISARMED:
             self.arm_label.setText("已撤防 · 需手动重新布防")
@@ -2774,13 +3321,19 @@ class MainWindow(QMainWindow):
             self.status_label.setText("卫兵取证中")
             self.status_hint.setText("检测到非本人独自在前，正在录像")
         elif self.policy.alert_visible:
-            self.status_label.setText("多人提醒")
+            self.status_label.setText("有人在看屏幕" if self.multi_mode == "gaze" else "多人提醒")
         else:
+            gaze_mode = self.multi_mode == "gaze"
             self.status_label.setText("监测中")
-            if self.policy.incident_latched and self._auto_closed:
+            if gaze_mode and self._auto_closed and self.latest_count >= 2:
+                self.status_hint.setText("没人看屏幕了 · 黑屏已自动关闭，再看会再遮挡")
+            elif self.policy.incident_latched and self._auto_closed:
                 self.status_hint.setText("本人已在场 · 黑屏已自动关闭")
             elif self.policy.incident_latched:
-                self.status_hint.setText("本次已关闭 · 等待人数恢复")
+                self.status_hint.setText("本次已关闭 · 移开视线约 3 秒后重新计算" if gaze_mode
+                                         else "本次已关闭 · 等待人数恢复")
+            elif gaze_mode and self.latest_count >= 2:
+                self.status_hint.setText("多人在场 · 只录像，有人看屏幕才遮挡")
             elif self.latest_count >= 2:
                 self.status_hint.setText("发现多张人脸，请留意隐私")
             else:
@@ -2811,6 +3364,8 @@ class MainWindow(QMainWindow):
             self.mute_toggle.setChecked(self.mute_on_blackout)
             self.hide_mirroring_toggle.setChecked(self.hide_mirroring)
             self.cover_combo.setCurrentIndex(max(0, self.cover_combo.findData(self.cover_mode)))
+            self.refresh_multi_mode_ui()
+            self.refresh_mail_status()
             near = min(range(self.near_combo.count()),
                        key=lambda i: abs(self.near_combo.itemData(i) - self.near_face_ratio))
             self.near_combo.setCurrentIndex(near)
@@ -2846,18 +3401,28 @@ class MainWindow(QMainWindow):
         QApplication.instance().quit()
 
 
+def should_stay_at_login(settings):
+    """Started by the login / wake item: keep running, or quit at once?"""
+    return bool(settings.get("autostart") or (
+        settings.get("lockdown_pending") and settings.get("intruder_enabled")))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="隐私卫士 / 本地摄像头多人提醒与无感录像")
     parser.add_argument("--screenshot", type=Path, help="渲染主界面到 PNG 后退出；不会打开摄像头")
     parser.add_argument("--page", type=int, default=0, help="配合 --screenshot：0 实时监测，1 录像与设置，2 使用说明")
     parser.add_argument("--alert-screenshot", type=Path, help="渲染全屏黑屏提示到 PNG 后退出；不会打开摄像头")
     parser.add_argument("--smoke-test", action="store_true", help="加载识别模型和界面后退出；不会打开摄像头")
+    parser.add_argument(macos.LOGIN_ARG, dest="login", action="store_true",
+                        help="登录或唤醒时由系统启动：开了开机自启或处在「动过电脑」状态才在后台继续，否则直接退出")
     parser.add_argument("--merge-selftest", action="store_true",
                         help="在临时文件夹合成一段测试录像（H.264+AAC）后退出；成功返回 0")
-    args = parser.parse_args(argv)
+    args, _unknown = parser.parse_known_args(argv)
     if args.merge_selftest:
         from .merge import selftest
         return 0 if selftest().ok else 1
+    if args.login and not should_stay_at_login(storage.load_settings()):
+        return 0  # 开机自启 off and no lockdown: quit before any window or Dock icon
     app = QApplication(sys.argv[:1])
     if not QFontDatabase.families() and sys.platform == "win32":
         # Qt's headless platform does not enumerate installed Windows fonts.
@@ -2872,7 +3437,12 @@ def main(argv=None):
     app.setStyleSheet(style_sheet())
     app.setFont(QFont(UI_FONT, 10))
     window = MainWindow()
-    window.show()
+    if args.login:
+        window.quiet_start()  # at login / wake it starts quietly in the background
+    else:
+        window.show()
+    if not (args.smoke_test or args.screenshot or args.alert_screenshot):
+        QTimer.singleShot(300, lambda: window.launched(at_login=args.login))
     if args.smoke_test:
         from .detection import FaceCounter
         if hashlib.sha256(MODEL.read_bytes()).hexdigest() != MODEL_SHA256:

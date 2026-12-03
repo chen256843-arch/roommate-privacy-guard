@@ -158,6 +158,147 @@ def face_yaw(face_row) -> float | None:
     return (nose_x - middle) / half
 
 
+# ---- "Is this person looking at the screen?" ------------------------------
+# The camera sits on the screen, so looking at the screen means looking (about)
+# at the camera: gaze within ~15° of it. The gaze is the head turn plus, when
+# the eyes are big enough in the picture, where the iris sits inside the eye.
+#
+# When in doubt, guilty: a face counts as looking unless it is clearly looking
+# away. No landmarks -> looking; eyes too small / dark to read -> they might be
+# side-eyeing, so any head turn the eyes could make up for counts as looking.
+LOOK_MAX_DEGREES = 18.0  # gaze within this of the camera: looking at the screen
+LOOK_MARGIN_DEGREES = 7.0  # plus this much for the error of the eye reading
+LOOK_HEAD_LIMIT_DEGREES = 50.0  # a head turned further is never looking
+# Nose height between the eye line (0) and the mouth line (1). About 0.5 facing
+# the camera; a head bent well down (a phone in the lap) pushes it towards 1, a
+# head tipped far back towards 0.
+LOOK_PITCH_RANGE = (0.15, 0.85)
+IRIS_MIN_EYE_DISTANCE = 34.0  # px between the eyes (~1 m away) to read the iris
+EYE_DEGREES_PER_OFFSET = 35.0  # iris at the corner of the eye ≈ 35° sideways
+EYE_MAX_DEGREES = 25.0
+# Keep counting a face as looking this long after the last look (one missed
+# frame must not restart the hold time).
+LOOK_HOLD_SECONDS = 0.35
+
+
+def head_yaw_degrees(face_row) -> float | None:
+    """Head turn in degrees (sign as :func:`face_yaw`); ``None`` without landmarks."""
+    value = face_yaw(face_row)
+    if value is None:
+        return None
+    return math.degrees(math.asin(max(-1.0, min(1.0, value / 0.85))))
+
+
+def face_pitch(face_row) -> float | None:
+    """Nose height between eye line (0) and mouth line (1); ~0.5 facing the camera."""
+    row = np.asarray(face_row, dtype=np.float32).reshape(-1)
+    if row.size < 14:
+        return None
+    eyes = (float(row[5]) + float(row[7])) / 2.0
+    mouth = (float(row[11]) + float(row[13])) / 2.0
+    span = mouth - eyes
+    if span <= 1.0:
+        return None
+    return (float(row[9]) - eyes) / span
+
+
+def _eye_offset(gray: np.ndarray, cx: float, cy: float, distance: float) -> float | None:
+    """Iris position inside one eye: -1 (image left) .. 1 (image right)."""
+    half_w, half_h = 0.30 * distance, 0.13 * distance
+    left, right = int(round(cx - half_w)), int(round(cx + half_w))
+    top, bottom = int(round(cy - half_h)), int(round(cy + half_h))
+    if left < 0 or top < 0 or right > gray.shape[1] or bottom > gray.shape[0]:
+        return None
+    crop = gray[top:bottom, left:right]
+    if crop.shape[0] < 5 or crop.shape[1] < 10:
+        return None
+    crop = cv2.GaussianBlur(crop, (3, 3), 0).astype(np.float32)
+    if float(crop.max() - crop.min()) < 25:
+        return None  # flat: eye closed, glare or too dark to tell
+    # Eye opening: columns that reach down to dark (lashes, lid line, iris).
+    reach = np.percentile(crop, 35)
+    columns = np.where(crop.min(axis=0) <= reach)[0]
+    if len(columns) < 6:
+        return None
+    start, end = float(columns[0]), float(columns[-1])
+    half = (end - start) / 2.0
+    if half < 3:
+        return None
+    # Iris: columns with a tall run of very dark pixels (lashes only add 1-2).
+    dark = (crop <= np.percentile(crop, 15)).sum(axis=0).astype(np.float32)
+    weights = np.clip(dark - np.median(dark), 0, None)
+    if float(weights.sum()) <= 0:
+        return None
+    iris = float((weights * np.arange(len(weights))).sum() / weights.sum())
+    return max(-1.0, min(1.0, (iris - (start + half)) / half))
+
+
+def iris_offset(gray: np.ndarray, face_row) -> float | None:
+    """Mean iris offset of both eyes; ``None`` when the eyes are too small."""
+    row = np.asarray(face_row, dtype=np.float32).reshape(-1)
+    if gray is None or row.size < 14:
+        return None
+    (ax, ay), (bx, by) = (float(row[4]), float(row[5])), (float(row[6]), float(row[7]))
+    distance = math.hypot(bx - ax, by - ay)
+    if distance < IRIS_MIN_EYE_DISTANCE:
+        return None
+    offsets = [o for o in (_eye_offset(gray, ax, ay, distance),
+                           _eye_offset(gray, bx, by, distance)) if o is not None]
+    if not offsets:
+        return None
+    return float(sum(offsets) / len(offsets))
+
+
+def gaze_degrees(gray: np.ndarray, face_row) -> float | None:
+    """Sideways gaze relative to the camera: head turn plus eye turn."""
+    head = head_yaw_degrees(face_row)
+    if head is None:
+        return None
+    offset = iris_offset(gray, face_row)
+    eyes = 0.0 if offset is None else max(
+        -EYE_MAX_DEGREES, min(EYE_MAX_DEGREES, offset * EYE_DEGREES_PER_OFFSET))
+    return head + eyes
+
+
+def looking_at_screen(gray: np.ndarray, face_row) -> bool:
+    """Whether this face may be looking at the screen (≈ at the camera).
+
+    Doubt counts as looking: only a face clearly turned or bent away is not.
+    """
+    head = head_yaw_degrees(face_row)
+    if head is None:
+        return True  # can't tell which way it faces
+    if abs(head) > LOOK_HEAD_LIMIT_DEGREES:
+        return False
+    pitch = face_pitch(face_row)
+    if pitch is not None and not (LOOK_PITCH_RANGE[0] <= pitch <= LOOK_PITCH_RANGE[1]):
+        return False
+    offset = iris_offset(gray, face_row)
+    if offset is None:
+        # Eyes unreadable: the eyes alone can turn up to EYE_MAX_DEGREES.
+        return abs(head) <= LOOK_MAX_DEGREES + EYE_MAX_DEGREES
+    gaze = head + max(-EYE_MAX_DEGREES, min(EYE_MAX_DEGREES, offset * EYE_DEGREES_PER_OFFSET))
+    return abs(gaze) <= LOOK_MAX_DEGREES + LOOK_MARGIN_DEGREES
+
+
+def count_peekers(faces, labels, looking) -> int:
+    """How many people other than the owner are looking at the screen.
+
+    The owner is the face recognized as the owner. When nobody is (no
+    enrollment, odd light), one person at the screen is still you: the biggest
+    face that is not a sure stranger. Everyone else is presumed a peeker.
+    """
+    if faces is None or len(faces) == 0:
+        return 0
+    labels = list(labels or [None] * len(faces))
+    owners = {i for i, label in enumerate(labels) if label == "owner"}
+    if not owners:
+        maybe_you = [i for i, label in enumerate(labels) if label != "stranger"]
+        if maybe_you:
+            owners = {max(maybe_you, key=lambda i: float(faces[i][2]) * float(faces[i][3]))}
+    return sum(1 for i in range(len(faces)) if looking[i] and i not in owners)
+
+
 # "Only count nearby faces": a face counts when its box is at least this share
 # of the frame width. With a laptop camera (~70° wide) a 15 cm face is about
 # 0.15 / (1.4 * distance_m) of the width: ~0.10 at 1 m, ~0.05 at 2 m.
@@ -208,7 +349,7 @@ def _canvas(frame: np.ndarray) -> tuple[np.ndarray, int, int]:
 
 
 def _preview_image(
-    frame: np.ndarray, faces: np.ndarray, box_colors=None, far_faces=None
+    frame: np.ndarray, faces: np.ndarray, box_colors=None, far_faces=None, looking=None
 ) -> QImage:
     """Draw boxes in the detector's coordinates and letterbox into a QImage.
 
@@ -235,6 +376,12 @@ def _preview_image(
         if box_colors is not None and index < len(box_colors) and box_colors[index]:
             color = box_colors[index]
         cv2.rectangle(annotated, (left, top), (right, bottom), color, 2)
+        if looking is not None and index < len(looking) and looking[index]:
+            # "Looking at the screen": a red eye mark under the box.
+            cx = (left + right) // 2
+            mark_y = min(height - 8, bottom + 12)
+            cv2.ellipse(annotated, (cx, mark_y), (14, 7), 0, 0, 360, (60, 60, 235), 2, cv2.LINE_AA)
+            cv2.circle(annotated, (cx, mark_y), 4, (60, 60, 235), -1, cv2.LINE_AA)
         score = f"{float(face[-1]):.0%}"
         cv2.putText(
             annotated,
@@ -276,6 +423,7 @@ class CameraWorker(QThread):
     owner_sample = Signal(object)  # (128-D embedding, yaw) of the largest face while enrolling
     snapshot_saved = Signal(str, bool)  # path, success
     owner_verified = Signal(bool)  # result of a one-shot live owner face check
+    gaze = Signal(int, int, float)  # people looking (not the owner), all looking, timestamp
     failed = Signal(str)
     opened = Signal()
 
@@ -304,7 +452,7 @@ class CameraWorker(QThread):
         self._enrolling = False
         self._rec_on = False
         self._rec_dir: Path | None = None
-        self._snapshot: tuple[Path, str] | None = None
+        self._snapshots: list[tuple[Path, str]] = []  # photos to take from the next frame
         self._verify_requested = False
         self._identify = False  # recognize faces while a blackout is shown
         self._min_face_ratio = 0.0  # ignore faces narrower than this share of the frame
@@ -318,6 +466,8 @@ class CameraWorker(QThread):
         self._identity_gen = 0  # bumped on template change; drops stale results
         # Recent sure answers per face: (center_x, center_y, width, time, label).
         self._tracks: list[tuple] = []
+        self._gaze = False  # watch who is looking at the screen
+        self._labels: list = []  # per-face labels of the last recognition
 
     # ---- GUI-thread controls (thread-safe) --------------------------------
     def set_guard(self, enabled: bool, owner_features=None, threshold=None) -> None:
@@ -343,7 +493,7 @@ class CameraWorker(QThread):
     def request_snapshot(self, path: Path, label: str = "CAM") -> None:
         """Save the next clean camera frame (no boxes) to ``path``."""
         with self._lock:
-            self._snapshot = (Path(path), label)
+            self._snapshots.append((Path(path), label))
 
     def set_min_face_ratio(self, ratio: float) -> None:
         """Only count faces at least ``ratio`` of the frame width (0 = all)."""
@@ -370,6 +520,19 @@ class CameraWorker(QThread):
         with self._lock:
             self._identify = bool(on)
 
+    def set_gaze(self, on: bool) -> None:
+        """Report who is looking at the screen (signal :attr:`gaze`) every frame."""
+        with self._lock:
+            self._gaze = bool(on)
+
+    def _gaze_check(self, frame, faces, labels):
+        """Return (peekers, lookers, per-face looking flags)."""
+        if faces is None or len(faces) == 0:
+            return 0, 0, []
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        looking = [looking_at_screen(gray, face) for face in faces]
+        return count_peekers(faces, labels, looking), sum(looking), looking
+
     def request_verify(self) -> None:
         """Verify on the next frame whether the enrolled owner is present."""
         with self._lock:
@@ -380,16 +543,14 @@ class CameraWorker(QThread):
 
     def _take_pending_snapshot(self, frame: np.ndarray) -> None:
         with self._lock:
-            pending, self._snapshot = self._snapshot, None
-        if pending is None:
-            return
-        path, label = pending
-        try:
-            save_image(path, frame, label)
-        except Exception:
-            self.snapshot_saved.emit(str(path), False)
-        else:
-            self.snapshot_saved.emit(str(path), True)
+            pending, self._snapshots = self._snapshots, []
+        for path, label in pending:
+            try:
+                save_image(path, frame, label)
+            except Exception:
+                self.snapshot_saved.emit(str(path), False)
+            else:
+                self.snapshot_saved.emit(str(path), True)
 
     def _open_camera(self) -> cv2.VideoCapture | None:
         if platform.system() == "Darwin" and not self.isInterruptionRequested():
@@ -458,9 +619,10 @@ class CameraWorker(QThread):
         box_colors = [None] * len(faces)
         largest = largest_face_index(faces)
         enroll_sample = None
+        labels = [None] * len(faces)
+        self._labels = list(labels)
         if recognizer is None:
             return None, False, box_colors, None
-        labels = [None] * len(faces)
         if owner_features:
             for index, face in enumerate(faces):
                 try:
@@ -486,6 +648,7 @@ class CameraWorker(QThread):
                                  face_yaw(faces[largest]))
             except Exception:
                 enroll_sample = None
+        self._labels = list(labels)
         owner_present = "owner" in labels
         stranger_alone = (len(faces) == 1 and labels[0] == "stranger"
                           and bool(owner_features))
@@ -542,13 +705,16 @@ class CameraWorker(QThread):
             and now - cache[0] < self.identify_interval
             and len(cache[1]) == count
         ):
-            _, old_centers, owner_present, stranger_alone, old_colors = cache
+            _, old_centers, owner_present, stranger_alone, old_colors, old_labels = cache
             colors = [None] * count
+            labels = [None] * count
             if count:
                 centers = self._face_centers(faces)
                 for index, center in enumerate(centers):
                     nearest = int(np.argmin(((old_centers - center) ** 2).sum(axis=1)))
                     colors[index] = old_colors[nearest]
+                    labels[index] = old_labels[nearest]
+            self._labels = labels
             return owner_present, stranger_alone, colors, None, False
         owner_present, stranger_alone, colors, sample = self._analyze(
             recognizer, frame, faces, now, strict)
@@ -556,7 +722,7 @@ class CameraWorker(QThread):
             if generation == self._identity_gen:  # template unchanged meanwhile
                 self._identity_cache = (
                     now, self._face_centers(faces), owner_present, stranger_alone,
-                    list(colors),
+                    list(colors), list(self._labels),
                 )
         return owner_present, stranger_alone, colors, sample, True
 
@@ -641,8 +807,12 @@ class CameraWorker(QThread):
                     verify = self._verify_requested
                     self._verify_requested = False
                     enrolling = self._enrolling
+                    gaze_on = self._gaze
                     need_analysis = (
                         self._guard_enabled or enrolling or self._identify or verify
+                        # Look mode: tell the owner from the others once a
+                        # second person is there.
+                        or (gaze_on and bool(self._owner_features) and len(faces) >= 2)
                     )
                     if not need_analysis:
                         self._identity_cache = None
@@ -651,6 +821,7 @@ class CameraWorker(QThread):
                     recognizer = self._load_recognizer()
                     recognizer_tried = True
                 box_colors = None
+                self._labels = [None] * len(faces)
                 if need_analysis and recognizer is not None:
                     # Recognition is throttled, but ``analysis`` is still sent
                     # every frame so the hold triggers never see a frame gap.
@@ -670,13 +841,18 @@ class CameraWorker(QThread):
                     # No recognizer or no owner template: cannot confirm identity.
                     self.owner_verified.emit(False)
 
+                looking = None
+                if gaze_on:
+                    peekers, lookers, looking = self._gaze_check(mirrored, faces, self._labels)
+                    self.gaze.emit(int(peekers), int(lookers), sampled_at)
+
                 # Photo first, then recording: a snapshot requested together with
                 # a new recording is taken from the frame before writing starts.
                 self._take_pending_snapshot(mirrored)
                 sink = self._record_frame(sink, mirrored, sampled_at)
                 with self._lock:
                     want_preview = self._preview
-                preview = (_preview_image(mirrored, faces, box_colors, far_faces)
+                preview = (_preview_image(mirrored, faces, box_colors, far_faces, looking)
                            if want_preview else None)
                 self.frame_ready.emit(preview, len(faces), sampled_at)
         except Exception as exc:

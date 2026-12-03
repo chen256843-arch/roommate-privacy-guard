@@ -133,18 +133,28 @@ DEFAULT_SETTINGS = {
     "snapshot_screen": True,
     "auto_close_owner": True,  # close the blackout once only the owner remains
     "guard_snapshot": True,    # unattended trigger: snapshot first, then record
-    "auto_merge": True,
+    "auto_merge": True,        # merge camera+screen+audio into one video after recording
     "mute_on_blackout": True,  # macOS: mute system sound while the blackout is up
+    "multi_mode": "cover",     # two faces: "cover" right away, or "gaze" (record; cover when someone else looks)
     "cover_mode": "black",     # "black" (注意隐私) or "disguise" (a study-notes screen)
     "disguise_image": "",      # empty -> built-in study page
     "near_face_ratio": 0.0,    # only count faces at least this share of frame width
     "hide_mirroring": True,    # macOS: hide iPhone Mirroring while covered
-    "hotkey": "ctrl_cmd_b",    # macOS global shortcut to cover/uncover        # merge camera+screen+audio into one video after recording
-    "theme": "light",
+    "hotkey": "ctrl_cmd_b",    # macOS global shortcut to cover/uncover
+    "theme": "light",          # UI colour theme: light / graphite / fluent
     "mini_geometry": [],       # mini mode window: [x, y, width, height]
     "mini_preview": True,      # mini mode shows the camera preview (else status only)
-    "accent_color": "",        # custom UI accent colour ("" = the theme's own)          # UI colour theme: light / graphite / fluent
+    "accent_color": "",        # custom UI accent colour ("" = the theme's own)
     "guard_enabled": False,
+    "autostart": False,     # start at login, and after a wake if not running
+    "auto_monitor": False,  # start monitoring (camera) as soon as the app opens
+    "intruder_enabled": False,  # 防动电脑: mail evidence + sleep when someone else uses the Mac
+    "mail_to": "",
+    "mail_from": "",
+    "smtp_host": "",  # empty -> chosen from the sender's domain
+    "smtp_port": 0,
+    "lockdown_pending": False,  # slept because of an intruder; verify at next opening
+    "lockdown_sleeps": 0,
     "rearm_seconds": 60.0,
     "recordings_dir": "",  # empty -> RECORDINGS_DIR
     "snapshots_dir": "",  # empty -> SNAPSHOTS_DIR
