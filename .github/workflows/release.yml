@@ -49,8 +49,14 @@ jobs:
           path: PrivacyGuard-Windows-x64.zip
           if-no-files-found: error
 
+  # Apple silicon machines are often fully booked, so three kinds are asked and the first good build is used.
   macos:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -77,12 +83,12 @@ jobs:
       - run: ditto -c -k --keepParent "dist/隐私卫士.app" PrivacyGuard-macOS-arm64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: macos
+          name: ${{ matrix.os }}
           path: PrivacyGuard-macOS-arm64.zip
           if-no-files-found: error
 
   release:
-    if: inputs.tag != ''
+    if: ${{ !cancelled() && inputs.tag != '' && needs.windows.result == 'success' }}
     needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
@@ -93,7 +99,13 @@ jobs:
           ref: main
       - uses: actions/download-artifact@v4
         with:
-          merge-multiple: true
+          path: builds
+      - name: Collect the builds
+        run: |
+          mv builds/windows/PrivacyGuard-Windows-x64.zip .
+          mac=$(find builds -name PrivacyGuard-macOS-arm64.zip | sort | head -1)
+          [ -n "$mac" ] || { echo "::error::No Mac build"; exit 1; }
+          mv "$mac" .
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
