@@ -1,0 +1,104 @@
+name: Build and release
+
+# Windows app is built from main, macOS app from the mac branch.
+# Tests and a smoke test of the packaged app must pass before anything is published.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, e.g. v2.14 (leave empty to build only)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+          cache: pip
+      - run: python -m pip install -r requirements-build.txt
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests
+      - name: Package
+        run: ./build.ps1 -Python python
+      - name: Smoke test the packaged app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process dist/PrivacyGuard/PrivacyGuard.exe -ArgumentList '--smoke-test' -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'Smoke test timed out' }
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed: $($p.ExitCode)" }
+      - run: Compress-Archive -Path dist/PrivacyGuard -DestinationPath PrivacyGuard-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: PrivacyGuard-Windows-x64.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: mac
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements-build-mac.txt
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests
+      - name: Package
+        run: zsh build_mac.sh "$(which python)"
+      - name: Smoke test the packaged app
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          codesign --verify --deep --strict "dist/隐私卫士.app"
+          perl -e 'alarm 90; exec @ARGV' "dist/隐私卫士.app/Contents/MacOS/隐私卫士" --smoke-test
+      - run: ditto -c -k --keepParent "dist/隐私卫士.app" PrivacyGuard-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: PrivacyGuard-macOS-arm64.zip
+          if-no-files-found: error
+
+  release:
+    if: inputs.tag != ''
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          sha256sum PrivacyGuard-*.zip > SHA256SUMS.txt
+          gh release create "$TAG" PrivacyGuard-*.zip SHA256SUMS.txt \
+            --target main --title "Privacy Guard $TAG" --notes-file docs/release-notes.md
