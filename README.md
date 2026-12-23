@@ -4,11 +4,11 @@ English | [简体中文](README.zh-CN.md)
 
 **Someone leans in to read your screen. Your screen goes black.**
 
-![A second person leans in and the screen switches to a black cover, then to a page of lecture notes](docs/demo.gif)
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.svg"><img src="docs/hero-light.svg" width="100%" alt="One take across a Mac screen. The mouse presses Start and the camera preview shows you. A roommate leans in and the screen goes black. The mouse picks Disguise and the next time a page of lecture notes appears. With the last setting the screen is covered only when the roommate looks at it."></picture></p>
 
 Privacy Guard watches your webcam for a second face. When one stays in view for about a second, it covers every display. It works on Windows and on Macs with Apple silicon, and face detection runs on your own computer.
 
-*The people in the animation are drawn. The two covers are what the app really shows.*
+*The animations on this page are drawn, with the buttons in English. The app itself is in Chinese.*
 
 ## Download
 
@@ -33,6 +33,40 @@ Every release is built by [this workflow](.github/workflows/release.yml) from th
 3. When the cover is up, press **Esc** to dismiss it and stay off until you turn it back on. Press any other key to dismiss it for 60 seconds.
 
 ## What it does
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/cover-dark.svg"><img src="docs/cover-light.svg" width="100%" alt="A second person leans in to read a chat. A second later both displays are black. They leave and the chat is back."></picture></p>
+
+Press any key to lift the cover for 60 seconds, or **Esc** to switch it off until you turn it back on.
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/knows-dark.svg"><img src="docs/knows-light.svg" width="100%" alt="The app learns your face as you turn your head. A stranger appears next to you and the screen goes black. When only you are left it clears."></picture></p>
+
+Turn your head slowly for a few seconds and it learns your face.
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/disguise-dark.svg"><img src="docs/disguise-light.svg" width="100%" alt="The cover is switched from black to disguise. When someone leans in, the chat turns into a page of calculus notes."></picture></p>
+
+**Mac.** The person next to you sees a page of maths, not a black screen that says you are hiding something.
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/eyes-dark.svg"><img src="docs/eyes-light.svg" width="100%" alt="A roommate looks the other way and nothing happens. Their eyes turn to the screen and it goes black until they look away."></picture></p>
+
+**Mac.** For a shared room or a library, where people sit close but mind their own business.
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/shortcut-dark.svg"><img src="docs/shortcut-light.svg" width="100%" alt="Control, Command and B are pressed and the screen goes black. Pressed again, the chat is back."></picture></p>
+
+**Mac.** For when you would rather not wait for the camera.
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/silent-dark.svg"><img src="docs/silent-light.svg" width="100%" alt="Music plays in an iPhone Mirroring window. When the cover comes up the sound is muted and the window is hidden. Afterwards both return."></picture></p>
+
+**Mac.** For when your phone is playing a video on the Mac screen.
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/stranger-dark.svg"><img src="docs/stranger-light.svg" width="100%" alt="A stranger types on the Mac. The app takes a photo, the Mac goes to sleep, and an email with the photo arrives on a phone."></picture></p>
+
+**Mac.** Off until you set it up. The photo and a screenshot go from your own mailbox to the address you enter.
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/record-dark.svg"><img src="docs/record-light.svg" width="100%" alt="When a second person appears, a photo and a video are saved to a folder on the computer."></picture></p>
+
+Choose what is kept: photos, video, or neither.
+
+### On Windows and on Mac
 
 | | Windows 2.7 | Mac 2.14 |
 |---|:---:|:---:|

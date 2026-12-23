@@ -4,11 +4,49 @@
 
 **下载安装包**：[Releases](https://github.com/chen256843-arch/roommate-privacy-guard/releases/latest)（Windows 10/11 x64、Apple 芯片 Mac）
 
-Windows 本地摄像头防窥与无感取证工具。全部在本机离线运行，不上传任何画面。
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/hero-zh-dark.svg"><img src="docs/hero-zh-light.svg" width="100%" alt="一镜到底：点开始监测，画面里出现你；室友凑过来，屏幕变黑；换成伪装画面后，出现一页讲义；最后改成看屏幕才遮挡，室友眼睛转过来才变黑。"></picture></p>
+
+Windows 和 Mac 都能用的摄像头防窥工具。全部在本机离线运行，不上传任何画面。
 
 > **Mac 版**在 [`mac` 分支](https://github.com/chen256843-arch/roommate-privacy-guard/tree/mac)，使用和打包说明见 [README-mac.md](https://github.com/chen256843-arch/roommate-privacy-guard/blob/mac/README-mac.md)。Mac 版另有：遮挡时收起 iPhone 镜像、伪装画面、一键遮挡快捷键 ⌃⌘B、小窗模式、侧脸不误判为陌生人等。
 
-主要功能：
+## 看图认功能
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/cover-zh-dark.svg"><img src="docs/cover-zh-light.svg" width="100%" alt="第二个人凑过来看聊天，一秒后两块屏幕都变黑；人走了，画面恢复。"></picture></p>
+
+按任意键先让开 60 秒；按 `Esc` 就一直关着，直到你重新布防。
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/knows-zh-dark.svg"><img src="docs/knows-zh-light.svg" width="100%" alt="转转头，软件记住你的脸。陌生人出现，屏幕变黑；只剩你一个人时自动恢复。"></picture></p>
+
+慢慢转几秒头，它就记住你的脸。
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/disguise-zh-dark.svg"><img src="docs/disguise-zh-light.svg" width="100%" alt="把遮挡方式从黑屏换成伪装画面。有人凑过来时，聊天变成一页高数讲义。"></picture></p>
+
+**Mac 版。** 旁边的人看到的是一页高数，不是一块可疑的黑屏。
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/eyes-zh-dark.svg"><img src="docs/eyes-zh-light.svg" width="100%" alt="室友看着别处，什么都不会发生；眼睛一转向屏幕就变黑，移开后恢复。"></picture></p>
+
+**Mac 版。** 适合宿舍、图书馆：旁边坐着人，但人家没看你。
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/shortcut-zh-dark.svg"><img src="docs/shortcut-zh-light.svg" width="100%" alt="按下 Control、Command 和 B，屏幕变黑；再按一次恢复。"></picture></p>
+
+**Mac 版。** 不想等摄像头反应，就自己按。
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/silent-zh-dark.svg"><img src="docs/silent-zh-light.svg" width="100%" alt="iPhone 镜像里放着音乐。遮挡时静音并收起镜像窗口，之后都恢复。"></picture></p>
+
+**Mac 版。** 适合用 iPhone 镜像在电脑上看剧的时候。
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/stranger-zh-dark.svg"><img src="docs/stranger-zh-light.svg" width="100%" alt="陌生人在用电脑，软件拍下照片，电脑休眠，手机收到带照片的邮件。"></picture></p>
+
+**Mac 版。** 默认关着，设好邮箱才会用；照片和截图从你自己的邮箱发给你填的地址。
+
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/record-zh-dark.svg"><img src="docs/record-zh-light.svg" width="100%" alt="第二个人出现时，照片和录像存进电脑里的文件夹。"></picture></p>
+
+拍照、录像都能单独关掉。
+
+*这些动画是画出来的，界面做了简化。*
+
+## Windows 版的详细功能
 
 - **全屏黑屏提示**：检测到**两张或更多可见人脸**并持续设定时长后，所有屏幕立即变为纯黑，只显示四个大字「注意隐私」，不显示人数或任何画面内容。
 - **布防 / 撤防**：黑屏时按 `Esc` 为**撤防**，之后需手动「重新布防」才会再次生效；按**其他任意键**为**暂离**，经设定时间（默认 60 秒，可在界面调节 5–1800 秒）后自动重新布防。
