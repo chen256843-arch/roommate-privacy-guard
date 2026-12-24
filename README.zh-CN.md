@@ -2,13 +2,13 @@
 
 [English](README.md) | 简体中文
 
-**下载安装包**：[Releases](https://github.com/chen256843-arch/roommate-privacy-guard/releases/latest)（Windows 10/11 x64、Apple 芯片 Mac）
+**下载安装包**：[Releases](https://github.com/Chenqiaofou/roommate-privacy-guard/releases/latest)（Windows 10/11 x64、Apple 芯片 Mac）
 
 <p><picture><source media="(prefers-color-scheme: dark)" srcset="docs/hero-zh-dark.svg"><img src="docs/hero-zh-light.svg" width="100%" alt="一镜到底：点开始监测，画面里出现你；室友凑过来，屏幕变黑；换成伪装画面后，出现一页讲义；最后改成看屏幕才遮挡，室友眼睛转过来才变黑。"></picture></p>
 
 Windows 和 Mac 都能用的摄像头防窥工具。全部在本机离线运行，不上传任何画面。
 
-> **Mac 版**在 [`mac` 分支](https://github.com/chen256843-arch/roommate-privacy-guard/tree/mac)，使用和打包说明见 [README-mac.md](https://github.com/chen256843-arch/roommate-privacy-guard/blob/mac/README-mac.md)。Mac 版另有：遮挡时收起 iPhone 镜像、伪装画面、一键遮挡快捷键 ⌃⌘B、小窗模式、侧脸不误判为陌生人等。
+> **Mac 版**在 [`mac` 分支](https://github.com/Chenqiaofou/roommate-privacy-guard/tree/mac)，使用和打包说明见 [README-mac.md](https://github.com/Chenqiaofou/roommate-privacy-guard/blob/mac/README-mac.md)。Mac 版另有：遮挡时收起 iPhone 镜像、伪装画面、一键遮挡快捷键 ⌃⌘B、小窗模式、侧脸不误判为陌生人等。
 
 ## 看图认功能
 
@@ -68,7 +68,7 @@ Windows 和 Mac 都能用的摄像头防窥工具。全部在本机离线运行�
 
 ## 直接使用
 
-[Releases](https://github.com/chen256843-arch/roommate-privacy-guard/releases/latest) 里提供的是**文件夹版**：下载 `PrivacyGuard-Windows-x64.zip`，全部解压后运行 `PrivacyGuard.exe`。第一次打开时 Windows 会提示，点「更多信息 → 仍要运行」。单文件版可以按下面的「重新打包」自己生成，旁边放一个空的 `portable.ini` 就是便携版。
+[Releases](https://github.com/Chenqiaofou/roommate-privacy-guard/releases/latest) 里提供的是**文件夹版**：下载 `PrivacyGuard-Windows-x64.zip`，全部解压后运行 `PrivacyGuard.exe`。第一次打开时 Windows 会提示，点「更多信息 → 仍要运行」。单文件版可以按下面的「重新打包」自己生成，旁边放一个空的 `portable.ini` 就是便携版。
 
 三种形式功能完全相同，均无需安装 Python、VC++ 运行库或其他环境（已全部打包），也不需要管理员权限：
 

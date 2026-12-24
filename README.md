@@ -12,7 +12,7 @@ Privacy Guard watches your webcam for a second face. When one stays in view for 
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/chen256843-arch/roommate-privacy-guard/releases/latest). The interface is in Chinese; the steps below give the English for each button you need.
+Get the latest build from [Releases](https://github.com/Chenqiaofou/roommate-privacy-guard/releases/latest). The interface is in Chinese; the steps below give the English for each button you need.
 
 | | File | Needs |
 |---|---|---|
@@ -97,7 +97,7 @@ Recording other people, and recording sound in particular, is restricted in many
 - Side views, masks and dim light can cause missed or wrong detections. A face in a photo can count as a person.
 - The Windows build has passed automated tests but has not been tried with a real webcam yet. On the Mac, camera access, learning a face and the cover have been checked on a real machine; eye direction, distance and email alerts have only been tested with simulated input.
 
-If something goes wrong on your computer, please [open an issue](https://github.com/chen256843-arch/roommate-privacy-guard/issues).
+If something goes wrong on your computer, please [open an issue](https://github.com/Chenqiaofou/roommate-privacy-guard/issues).
 
 ## Run from source
 
@@ -112,7 +112,7 @@ python -m venv .venv
 
 ```bash
 # Mac, mac branch
-git clone -b mac https://github.com/chen256843-arch/roommate-privacy-guard.git
+git clone -b mac https://github.com/Chenqiaofou/roommate-privacy-guard.git
 cd roommate-privacy-guard
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements-mac.txt
