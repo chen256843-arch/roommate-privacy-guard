@@ -1,6 +1,6 @@
 # 隐私卫士 Mac 版 2.14
 
-从 Windows 版（[roommate-privacy-guard](https://github.com/chen256843-arch/roommate-privacy-guard)）移植而来，功能一样：两张及以上人脸 → 所有屏幕全黑、只显示「注意隐私」，另外有无感录像、卫兵模式、抓拍、合成视频、二级密码这些功能。全部在本机离线运行。
+从 Windows 版（[roommate-privacy-guard](https://github.com/Chenqiaofou/roommate-privacy-guard)）移植而来，功能一样：两张及以上人脸 → 所有屏幕全黑、只显示「注意隐私」，另外有无感录像、卫兵模式、抓拍、合成视频、二级密码这些功能。全部在本机离线运行。
 
 ## 2.14 开机自启、打开就开始监测
 
